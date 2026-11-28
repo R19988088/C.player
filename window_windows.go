@@ -278,7 +278,7 @@ func setupWindow(win *glfw.Window) {
 	// 无标题栏的无边框窗口：客户区铺满整窗，画面不留边框带
 	var corner int32 = 2 // DWMWCP_ROUND：系统圆角
 	procDwmSetWindowAttribute.Call(winHWND, 33, uintptr(unsafe.Pointer(&corner)), 4)
-	var borderColor uint32 = 0xFFFFFFFE // DWMWA_COLOR_NONE：不要系统描边
+	var borderColor uint32 = 0xFFFFFFFF // DWMWA_COLOR_DEFAULT：由 DWM 画系统标准描边
 	procDwmSetWindowAttribute.Call(winHWND, 34, uintptr(unsafe.Pointer(&borderColor)), 4)
 
 	// 保留 WS_THICKFRAME 等真正的窗口样式：系统的缩放边框、边缘拉伸、

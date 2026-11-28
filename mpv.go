@@ -266,6 +266,14 @@ func (p *Player) Duration() float64 { return p.getF("duration") }
 func (p *Player) Paused() bool      { return p.getB("pause") }
 func (p *Player) Ended() bool       { return p.getB("eof-reached") }
 
+// Height 返回视频的原始像素高度（用于决定窗口大小），未知时返回 0。
+func (p *Player) Height() float64 {
+	if h := p.getF("video-params/h"); h > 0 {
+		return h
+	}
+	return p.getF("height")
+}
+
 // Aspect 返回视频的实际显示比例（已考虑旋转与像素宽高比），未知时返回 0。
 func (p *Player) Aspect() float64 {
 	if ar := p.getF("video-params/aspect"); ar > 0 {

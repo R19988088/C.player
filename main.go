@@ -30,7 +30,9 @@ func main() {
 	}
 	defer glfw.Terminate()
 
-	glfw.WindowHint(glfw.Decorated, glfw.False) // 无标题栏
+	if runtime.GOOS == "windows" {
+		glfw.WindowHint(glfw.Decorated, glfw.False) // Windows 无标题栏
+	} // macOS 保留原生窗口框：由 AppKit 画系统圆角、描边、投影和红绿灯
 	glfw.WindowHint(glfw.ContextVersionMajor, 3)
 	glfw.WindowHint(glfw.ContextVersionMinor, 3)
 	glfw.WindowHint(glfw.OpenGLProfile, glfw.OpenGLCoreProfile)
@@ -78,17 +80,13 @@ func main() {
 	})
 	win.SetDropCallback(func(w *glfw.Window, names []string) {
 		if len(names) > 0 {
-			player.Load(names[0])
-			win.SetTitle(appTitle + " — " + names[0])
-			app.SetTitle(names[0])
+			app.OpenFile(names[0])
 		}
 	})
 	win.SetFocusCallback(func(w *glfw.Window, focused bool) {})
 
 	if len(os.Args) > 1 {
-		player.Load(os.Args[1])
-		win.SetTitle(appTitle + " — " + os.Args[1])
-		app.SetTitle(os.Args[1])
+		app.OpenFile(os.Args[1])
 	}
 
 	last := time.Now()
@@ -109,6 +107,7 @@ func main() {
 		if nf < 4 { debugf("frame done %d", nf); nf++ }
 		win.SwapBuffers()
 	}
+	app.savePosition()
 }
 
 func debugf(format string, a ...interface{}) {

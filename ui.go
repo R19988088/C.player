@@ -16,6 +16,12 @@ import (
 	"github.com/go-gl/glfw/v3.3/glfw"
 )
 
+// 窗口大小按内容分辨率定：不足 1080p 拉到 1080，超过 2K 压到 1440。
+const (
+	minContentHeight = 1080.0
+	maxContentHeight = 1440.0
+)
+
 type menuItem struct {
 	header  bool
 	kind    int // 0 音频, 1 字幕, 2 关闭字幕
@@ -77,7 +83,13 @@ type App struct {
 	inResize       bool  // 正在拖动尺寸（不算 fps、不触发自截帧）
 	ar             float64
 	lastAR         time.Time
-	fittedAR       float64
+	fitKey         float64 // 已经按哪个「比例 + 目标高度」调过窗口
+
+	// 播放位置记忆
+	curFile  string
+	resume   *resumeStore
+	resumeAt float64
+	lastSave time.Time
 
 	// 画面内拖拽移动窗口
 	holdDrag  bool
@@ -112,10 +124,54 @@ func NewApp(win *glfw.Window, p *Player) (*App, error) {
 		win: win, player: p, quad: quad, glass: gr, text: tx, progV: pv,
 		lastMove: time.Now(), lastFPS: time.Now(),
 		menuHover: -1, winBtnHover: -1,
+		resume: newResumeStore(),
 	}
 	installContextMenu(app)
 	installResizeHooks(func() float64 { return app.ar }, app.paintDuringResize)
 	return app, nil
+}
+
+// OpenFile 换片：加载、记下标题、准备恢复上次的播放位置。
+func (a *App) OpenFile(path string) {
+	a.savePosition()
+	a.player.Load(path)
+	a.SetTitle(path)
+	a.win.SetTitle(appTitle + " — " + path)
+	a.curFile = path
+	a.resumeAt = a.resume.get(path) // <=0 表示没有记录
+	a.lastSave = time.Now()
+}
+
+// savePosition 把当前位置记下来并落盘。
+func (a *App) savePosition() {
+	if a.curFile == "" {
+		return
+	}
+	pos, dur := a.player.TimePos(), a.player.Duration()
+	if a.player.Ended() || (pos > 1 && dur > 0 && pos > dur-2) {
+		a.resume.set(a.curFile, 0) // 看到结尾就当看完，下次从头放
+	} else if pos > 1 && dur > 0 {
+		a.resume.set(a.curFile, pos)
+	}
+	a.resume.flush()
+	a.lastSave = time.Now()
+}
+
+// restorePosition 视频时长就绪后跳回上次的位置（离结尾太近就从头放）。
+func (a *App) restorePosition() {
+	if a.resumeAt <= 0 {
+		return
+	}
+	dur := a.player.Duration()
+	if dur <= 0 {
+		return
+	}
+	pos := a.resumeAt
+	a.resumeAt = 0
+	if pos < dur-10 {
+		debugf("resume: seek %.1f / %.1f", pos, dur)
+		a.player.SeekAbsolute(pos)
+	}
 }
 
 // ------------------------------------------------------------------ 布局
@@ -480,7 +536,9 @@ func (a *App) OnKey(key glfw.Key, action glfw.Action, mods glfw.ModifierKey) {
 	}
 }
 
-// fitToAspect 让窗口等于视频比例：宽度不变，高度按比例补/裁一次。
+// fitToAspect 让窗口按视频比例、并按内容分辨率定大小：
+// 低于 1080p 的内容拉到 1080 高，高于 2K 的压到 1440 高。同一支视频只调一次，
+// 之后用户自己拉伸就不再打扰。
 func (a *App) fitToAspect() {
 	if a.ar <= 0 || a.winW < 1 || a.winH < 1 {
 		return
@@ -488,21 +546,16 @@ func (a *App) fitToAspect() {
 	if a.isFullscreen() || isMaximized(a.win) {
 		return
 	}
-	cur := float64(a.winW) / float64(a.winH)
-	if math.Abs(cur-a.ar) < 0.005 {
-		a.fittedAR = a.ar
+	h := a.player.Height()
+	if h <= 0 {
 		return
 	}
-	if a.fittedAR == a.ar {
-		return // 已经为这个比例调过一次，用户再拉伸就别打扰
+	h = math.Min(math.Max(h, minContentHeight), maxContentHeight)
+	if key := a.ar*1000 + h; a.fitKey != key {
+		a.fitKey = key
+		// 窗口是 DPI 感知的无边框窗，SetSize 给的就是像素
+		a.win.SetSize(int(math.Round(h*a.ar)), int(math.Round(h)))
 	}
-	w := a.winW
-	h := int32(float64(w) / a.ar)
-	if h < 200 {
-		return
-	}
-	a.fittedAR = a.ar
-	a.win.SetSize(int(w), int(h))
 }
 
 func (a *App) isFullscreen() bool {
@@ -553,9 +606,15 @@ func (a *App) Frame(now time.Time, dt float32) {
 	if now.Sub(a.lastAR) > 300*time.Millisecond {
 		a.ar = a.player.Aspect()
 		a.lastAR = now
+		a.restorePosition()
 		if a.ar > 0 && !a.inResize {
 			a.fitToAspect()
 		}
+	}
+
+	// 播放中每 15 秒记一次位置
+	if a.curFile != "" && now.Sub(a.lastSave) > 15*time.Second {
+		a.savePosition()
 	}
 	if a.fb == nil {
 		a.fb = newFramebuffer(a.fbW, a.fbH)
@@ -649,10 +708,6 @@ func (a *App) Frame(now time.Time, dt float32) {
 		a.drawWindowButtons()
 	}
 
-	// 6) 1px 描边：贴着窗口圆角走一圈
-	clipAll(a.fbW, a.fbH)
-	a.glass.RoundRectStroke(0.5, 0.5, float32(a.fbW)-0.5, float32(a.fbH)-0.5,
-		8*a.scale, 1, [4]float32{1, 1, 1, 1}, 0.22)
 
 	// 开发用：把窗口内容读回来存成 PNG（不依赖屏幕截图）
 	if shot := os.Getenv("GLASSPLAYER_SHOT"); shot != "" && a.frames > 2 && a.barT > 0.85 {
