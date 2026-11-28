@@ -1,0 +1,89 @@
+func (a *App) drawBar() {
+	if a.barT <= 0.01 || a.fb == nil {
+		return
+	}
+	s := a.scale
+	op := easeOut(a.barT)
+	off := (1 - op) * 26 * s
+
+	gl.Enable(gl.BLEND)
+	gl.BlendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
+	a.glass.Rip = nil
+
+	// ---------------------------------------------------------------- 进度条
+	dur := a.player.Duration()
+	pos := a.player.TimePos()
+	frac := float32(0)
+	if a.dragging {
+		frac = float32(a.dragT)
+	} else if dur > 0 && pos > 0 {
+		frac = float32(pos / dur)
+	}
+	frac = clampf(frac, 0, 1)
+
+	tr := [4]float32{a.track[0], a.track[1] + off, a.track[2], a.track[3] + off}
+	rr := (tr[3] - tr[1]) * 0.5
+	// 阴影：让细线在任何画面上都看得见
+	a.glass.RoundRect(tr[0], tr[1]+1.5*s, tr[2], tr[3]+1.5*s, rr, [4]float32{0, 0, 0, 0.45}, op)
+	// 未播放部分
+	a.glass.RoundRect(tr[0], tr[1], tr[2], tr[3], rr, [4]float32{1, 1, 1, 0.30}, op)
+	// 已播放部分
+	playedW := (tr[2] - tr[0]) * frac
+	if playedW > 1.5 {
+		a.glass.RoundRect(tr[0], tr[1], tr[0]+playedW, tr[3], rr, [4]float32{1, 1, 1, 0.95}, op)
+	}
+	// 手柄：悬停或拖动时出现
+	if (a.trackHover || a.dragging) && dur > 0 {
+		r := float32(4.5) * s
+		if a.dragging {
+			r = 5.5 * s
+		}
+		cx := tr[0] + playedW
+		cy := (tr[1] + tr[3]) * 0.5
+		a.glass.RoundRect(cx-r-2.5*s, cy-r-2.5*s, cx+r+2.5*s, cy+r+2.5*s, r+2.5*s,
+			[4]float32{1, 1, 1, 0.18}, op)
+		a.glass.RoundRect(cx-r, cy-r, cx+r, cy+r, r, [4]float32{1, 1, 1, 0.98}, op)
+	}
+
+	// ------------------------------------------------------- 播放/暂停（液态玻璃珠）
+	pb := [4]float32{a.play[0], a.play[1] + off, a.play[2], a.play[3] + off}
+	bs := defaultGlass()
+	bs.Shape = 1                                  // 球冠 = 真实的平凸透镜
+	bs.Radius = (pb[2] - pb[0]) * 0.5
+	bs.Thickness = bs.Radius * 0.72               // 冠高
+	bs.Bevel = 1
+	bs.Dome = 0
+	bs.Rough = 0.03
+	bs.Sigma = [3]float32{0.006, 0.003, 0.005}
+	bs.Opacity = op
+
+	// 珠子下方的投影，让它真的"浮"在画面上
+	a.glass.RoundRect(pb[0]+1*s, pb[1]+3*s, pb[2]+1*s, pb[3]+3*s, bs.Radius,
+		[4]float32{0, 0, 0, 0.28}, op)
+	a.glass.Glass(pb[0], pb[1], pb[2], pb[3], bs, a.fb.Tex)
+
+	mode := int32(0)
+	if !a.player.Paused() {
+		mode = 1
+	}
+	pad := 7 * s
+	// 图标先画一层暗影，亮画面里也看得清
+	a.glass.Icon(pb[0]+pad, pb[1]+pad*0.9+1*s, pb[2]-pad, pb[3]-pad*0.9+1*s, mode,
+		[4]float32{0, 0, 0, 0.45}, op)
+	a.glass.Icon(pb[0]+pad, pb[1]+pad*0.9, pb[2]-pad, pb[3]-pad*0.9, mode,
+		[4]float32{1, 1, 1, 0.98}, op)
+
+	// 时间：只在悬停时出现，贴着按钮行右侧
+	if (a.trackHover || a.barHover || a.dragging) && dur > 0 {
+		cur := pos
+		if a.dragging {
+			cur = a.dragT * dur
+		}
+		txt := fmt.Sprintf("%s / %s", fmtTime(cur), fmtTime(dur))
+		sz := int(11 * s)
+		_, hh := a.text.Measure(txt, sz)
+		ty := (pb[1]+pb[3])*0.5 - hh*0.5
+		a.text.Draw(txt, a.track[2], ty, sz, [4]float32{1, 1, 1, 0.92}, op, AlignRight, a.fbW, a.fbH)
+	}
+	clipAll(a.fbW, a.fbH)
+}

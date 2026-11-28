@@ -1,0 +1,16 @@
+# 构建产物
+glassplayer.exe
+*.exe
+*.obj
+
+# 运行时依赖：libmpv-2.dll 单文件 116MB，超过 GitHub 单文件限制，
+# 需要自行从 mpv 官方 dev 包取一份放到项目根目录（或 third_party/mpv/）
+libmpv-2.dll
+third_party/mpv/libmpv-2.dll
+
+# 第三方原始压缩包
+third_party/*.7z
+third_party/*.zip
+
+# 开发用临时程序
+_dev/transp/t.exe
