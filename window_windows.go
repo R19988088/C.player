@@ -53,6 +53,8 @@ const (
 	HTTRANSPARENT      = ^uintptr(0) // -1，返回时会截断为 32 位
 	WM_CONTEXTMENU     = 0x007B
 	WM_SIZE            = 0x0005
+	wmNCLButtonDown    = 0x00A1
+	htCaption          = 2
 	WM_SIZING          = 0x0214
 
 	WMSZ_LEFT        = 1
@@ -89,6 +91,8 @@ var (
 	procFindWindowW           = user32.NewProc("FindWindowW")
 	procSetWindowPos          = user32.NewProc("SetWindowPos")
 	procDwmSetWindowAttribute = dwmapi.NewProc("DwmSetWindowAttribute")
+	procSendMessageW          = user32.NewProc("SendMessageW")
+	procReleaseCapture        = user32.NewProc("ReleaseCapture")
 	procDwmExtendFrameIntoClientArea = dwmapi.NewProc("DwmExtendFrameIntoClientArea")
 )
 
@@ -437,6 +441,19 @@ func hitTest(hwnd, lParam uintptr) uintptr {
 		return HTCAPTION
 	}
 	return HTCLIENT
+}
+
+// startWindowDrag 把当前左键拖动交给系统窗口管理器：和拖标题栏完全一样，
+// 贴边分屏、双屏来回都走系统自己的逻辑。
+func startWindowDrag() {
+	if winHWND == 0 {
+		return
+	}
+	procReleaseCapture.Call()
+	var pt winPoint
+	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+	lp := uintptr(uint32(uint16(pt.X))) | uintptr(uint32(uint16(pt.Y)))<<16
+	procSendMessageW.Call(winHWND, wmNCLButtonDown, htCaption, lp)
 }
 
 func toggleMaximize(win *glfw.Window) {

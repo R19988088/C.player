@@ -80,6 +80,7 @@ func main() {
 		if len(names) > 0 {
 			player.Load(names[0])
 			win.SetTitle(appTitle + " — " + names[0])
+			app.SetTitle(names[0])
 		}
 	})
 	win.SetFocusCallback(func(w *glfw.Window, focused bool) {})
@@ -87,6 +88,7 @@ func main() {
 	if len(os.Args) > 1 {
 		player.Load(os.Args[1])
 		win.SetTitle(appTitle + " — " + os.Args[1])
+		app.SetTitle(os.Args[1])
 	}
 
 	last := time.Now()

@@ -203,6 +203,7 @@ uniform vec4  uRect;
 uniform float uRadius;
 uniform vec4  uColor;
 uniform float uOpacity;
+uniform float uStroke;   // 0 = 实心填充；>0 = 只画内宽为 uStroke 的描边
 void main() {
     vec2 p = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);
     vec2 c = (uRect.xy + uRect.zw) * 0.5;
@@ -210,7 +211,12 @@ void main() {
     float r = min(uRadius, min(hs.x, hs.y));
     vec2 q = abs(p - c) - hs + vec2(r);
     float d = min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
-    float a = clamp(0.5 - d / 1.2, 0.0, 1.0);
+    float a;
+    if (uStroke > 0.0) {
+        a = clamp(0.5 - (abs(d + uStroke * 0.5) - uStroke * 0.5) / 1.2, 0.0, 1.0);
+    } else {
+        a = clamp(0.5 - d / 1.2, 0.0, 1.0);
+    }
     fragColor = vec4(uColor.rgb, uColor.a * a * uOpacity);
 }`
 
@@ -300,7 +306,6 @@ uniform float     uShadow;
 void main() {
     vec2 p = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);
     vec2 t = (p - uBox.xy) / (uBox.zw - uBox.xy);
-    t.y = 1.0 - t.y;
     float a = texture(uTex, t).r * uColor.a * uOpacity;
     fragColor = vec4(uColor.rgb, a);
 }`
@@ -315,7 +320,6 @@ uniform float     uOpacity;
 void main() {
     vec2 p = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);
     vec2 t = (p - uBox.xy) / (uBox.zw - uBox.xy);
-    t.y = 1.0 - t.y;
     float a = texture(uTex, t).r;
     a = smoothstep(0.0, 1.0, a) * 0.55;
     fragColor = vec4(0.0, 0.0, 0.0, a * uOpacity);

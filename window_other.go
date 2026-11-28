@@ -27,3 +27,5 @@ func isMaximized(win *glfw.Window) bool {
 }
 
 func drawsWindowButtons() bool { return true }
+
+func startWindowDrag() {}

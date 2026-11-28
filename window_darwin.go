@@ -43,3 +43,5 @@ func isMaximized(win *glfw.Window) bool {
 
 // macOS 的窗口按钮由系统绘制（红绿灯在左），UI 不再自绘
 func drawsWindowButtons() bool { return false }
+
+func startWindowDrag() {}

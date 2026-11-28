@@ -79,6 +79,16 @@ type App struct {
 	lastAR         time.Time
 	fittedAR       float64
 
+	// 画面内拖拽移动窗口
+	holdDrag  bool
+	dragMoved bool
+	pressX    float32
+	pressY    float32
+
+	// 顶部标题
+	title  string
+	titleT float32
+
 	frames int
 	fps    float64
 	lastFPS time.Time
@@ -298,6 +308,17 @@ func (a *App) OnCursor(x, y float64) {
 	a.my = float32(y) - float32(a.mg)
 	a.inWindow = true
 	a.lastMove = time.Now()
+
+	// 按住左键在画面里拖动 → 交给系统窗口管理器移动窗口；
+	// 只是点一下（没移动）就仍然算“点画面切换播放”。
+	if a.holdDrag && !a.dragMoved {
+		dx := a.mx - a.pressX
+		dy := a.my - a.pressY
+		if dx*dx+dy*dy > 25*a.scale*a.scale {
+			a.dragMoved = true
+			startWindowDrag()
+		}
+	}
 }
 
 func (a *App) OnMouseButton(button glfw.MouseButton, action glfw.Action) {
@@ -321,7 +342,15 @@ func (a *App) OnMouseButton(button glfw.MouseButton, action glfw.Action) {
 		if a.dragging {
 			a.dragging = false
 			a.seekToDrag()
-		return
+			return
+		}
+		if a.holdDrag {
+			a.holdDrag = false
+			if !a.dragMoved {
+				a.player.TogglePause() // 只是点了一下画面
+			}
+			a.dragMoved = false
+			return
 		}
 		return
 	}
@@ -360,8 +389,10 @@ func (a *App) OnMouseButton(button glfw.MouseButton, action glfw.Action) {
 		a.seekToDrag()
 		return
 	}
-	// 点击画面：切换播放/暂停（与常见播放器一致）
-	a.player.TogglePause()
+	// 点击画面：先记下按下位置，松手时没移动就切换播放/暂停，移动了就是拖窗口
+	a.holdDrag = true
+	a.dragMoved = false
+	a.pressX, a.pressY = a.mx, a.my
 }
 
 func (a *App) trackFraction(x float32) float64 {
@@ -549,6 +580,16 @@ func (a *App) Frame(now time.Time, dt float32) {
 	k := minf(1, dt*9)
 	a.barT += (target - a.barT) * k
 
+	// 顶部标题：光标划到窗口上沿时浮出来
+	titleTarget := float32(0)
+	if a.title != "" && a.inWindow && a.my >= 0 && a.my < 78*a.scale {
+		titleTarget = 1
+	}
+	a.titleT += (titleTarget - a.titleT) * minf(1, dt*10)
+	if a.titleT < 0.002 {
+		a.titleT = 0
+	}
+
 	// 涟漪衰减
 	for i := range a.ripples {
 		a.rippleT[i] += dt
@@ -597,6 +638,9 @@ func (a *App) Frame(now time.Time, dt float32) {
 
 	// 3) 菜单由系统绘制（Win32 弹出菜单 / NSMenu），这里不画
 
+	// 3.5) 顶部标题（光标划过上沿时出现，自带小投影）
+	a.drawTitle()
+
 	// 4) 控制栏
 	a.drawBar()
 
@@ -604,6 +648,11 @@ func (a *App) Frame(now time.Time, dt float32) {
 	if drawsWindowButtons() {
 		a.drawWindowButtons()
 	}
+
+	// 6) 1px 描边：贴着窗口圆角走一圈
+	clipAll(a.fbW, a.fbH)
+	a.glass.RoundRectStroke(0.5, 0.5, float32(a.fbW)-0.5, float32(a.fbH)-0.5,
+		8*a.scale, 1, [4]float32{1, 1, 1, 1}, 0.22)
 
 	// 开发用：把窗口内容读回来存成 PNG（不依赖屏幕截图）
 	if shot := os.Getenv("GLASSPLAYER_SHOT"); shot != "" && a.frames > 2 && a.barT > 0.85 {
@@ -648,6 +697,40 @@ func (a *App) paintDuringResize(cw, ch int32) {
 		debugf("resize paint %dx%d took %v", cw, ch, d)
 	}
 }
+// SetTitle 记下当前视频标题（文件名），用来在顶部浮出显示。
+func (a *App) SetTitle(path string) {
+	name := path
+	for i := len(path) - 1; i >= 0; i-- {
+		if path[i] == '/' || path[i] == '\\' {
+			name = path[i+1:]
+			break
+		}
+	}
+	a.title = name
+}
+
+func (a *App) drawTitle() {
+	if a.titleT <= 0.01 || a.title == "" {
+		return
+	}
+	s := a.scale
+	sz := int(15 * s)
+	maxW := float32(a.fbW) - 36*s
+	txt := a.title
+	if w, _ := a.text.Measure(txt, sz); w > maxW {
+		r := []rune(txt)
+		for len(r) > 1 {
+			r = r[:len(r)-1]
+			if w, _ := a.text.Measure(string(r)+"…", sz); w <= maxW {
+				txt = string(r) + "…"
+				break
+			}
+		}
+	}
+	clipAll(a.fbW, a.fbH)
+	a.text.Draw(txt, 18*s, 12*s, sz, [4]float32{1, 1, 1, 0.95}, a.titleT, AlignLeft, a.fbW, a.fbH)
+}
+
 func (a *App) drawVideo() {
 	if a.fb == nil || a.fb.Tex.id == 0 {
 		return

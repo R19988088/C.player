@@ -154,6 +154,15 @@ func (g *GlassRenderer) Glass(x0, y0, x1, y1 float32, st GlassStyle, scene *Text
 }
 
 func (g *GlassRenderer) RoundRect(x0, y0, x1, y1, radius float32, col [4]float32, opacity float32) {
+	g.roundRect(x0, y0, x1, y1, radius, 0, col, opacity)
+}
+
+// RoundRectStroke 画一条宽度为 w 的圆角描边（窗口 1px 细边用）。
+func (g *GlassRenderer) RoundRectStroke(x0, y0, x1, y1, radius, w float32, col [4]float32, opacity float32) {
+	g.roundRect(x0, y0, x1, y1, radius, w, col, opacity)
+}
+
+func (g *GlassRenderer) roundRect(x0, y0, x1, y1, radius, w float32, col [4]float32, opacity float32) {
 	if opacity <= 0.001 {
 		return
 	}
@@ -164,6 +173,7 @@ func (g *GlassRenderer) RoundRect(x0, y0, x1, y1, radius float32, col [4]float32
 	g.rr.u1f("uRadius", radius)
 	g.rr.u4f("uColor", col[0], col[1], col[2], col[3])
 	g.rr.u1f("uOpacity", opacity)
+	g.rr.u1f("uStroke", w)
 	gl.Enable(gl.BLEND)
 	gl.BlendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
 	g.quad.draw()
