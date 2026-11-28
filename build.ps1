@@ -56,7 +56,7 @@ $env:CGO_LDFLAGS = "-LC:/Users/Public/gp-build/lib -lmpv -lglfw3 -lopengl32 -lgd
 Write-Host "== 编译 ==" -ForegroundColor Cyan
 Push-Location $root
 try {
-    go build -trimpath -ldflags "-s -w" -o $Out .
+    go build -trimpath -ldflags "-s -w -H windowsgui" -o $Out .
 } finally {
     Pop-Location
 }

@@ -1,0 +1,30 @@
+#pragma code_page(65001)
+// Windows 资源：应用图标 + 版本信息（windres 编译成 rsrc_windows_amd64.syso）
+// 图标资源 ID 用 1，Explorer / 任务栏 / “打开方式”都读它。
+
+1 ICON "app.ico"
+
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEOS 0x4
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "080404b0"
+    BEGIN
+      VALUE "CompanyName", "C.player"
+      VALUE "FileDescription", "C.player 视频播放器"
+      VALUE "FileVersion", "1.0.0.0"
+      VALUE "InternalName", "C.player"
+      VALUE "OriginalFilename", "C.player.exe"
+      VALUE "ProductName", "C.player"
+      VALUE "ProductVersion", "1.0.0.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x804, 1200
+  END
+END

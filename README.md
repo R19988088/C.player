@@ -14,7 +14,7 @@
 
 **窗口**
 
-- 无标题栏（GLFW `Decorated=false`），Windows 上通过 `WM_NCCALCSIZE` 去掉非客户区，DWM 圆角与投影保留
+- 无标题栏（Windows 上 GLFW `Decorated=false`），`WM_NCCALCSIZE` 去掉非客户区，四角圆角、1px 描边由 DWM 自己画，代码里没有任何自绘边框；macOS 保留原生窗口框，圆角/描边/投影/红绿灯都是系统的
 - Windows：最小化 / 最大化 / 关闭三个按钮画在右上角，48×32 命中区，关闭按钮 hover 变红
 - macOS：`FullSizeContentView` + 透明标题栏 + 隐藏标题，红绿灯留在左上角
 - 边框可拖拽缩放（8px 边缘命中测试），顶部 34px 是拖拽带
@@ -34,10 +34,14 @@
 
 **播放与交互**
 
-- 右键画面：弹出玻璃菜单，列出所有音轨与字幕（内嵌 + 外挂），点击切换
+- 右键画面：弹出**系统原生菜单**（Windows `TrackPopupMenu`、macOS `NSMenu`），列出所有音轨与字幕（内嵌 + 外挂），点击切换
 - 外挂字幕/音轨自动识别（`sub-auto=fuzzy`、`audio-file-auto=fuzzy`，同名 `.srt/.ass` 自动挂载）
 - 进度条悬停变粗并出现手柄，拖动实时 seek（120ms 节流）
 - 播放中鼠标静止 2.2s，控制栏自动淡出
+- 光标划到顶部时淡入显示文件名（带小投影）
+- 在画面里按住拖动即移动窗口（走系统的 `WM_NCLBUTTONDOWN`，贴边分屏照旧）；只是点一下仍是播放/暂停
+- 播放位置记忆：按「路径 + 大小 + 修改时间」记位置，存 `%AppData%\GlassPlayer\resume.json`，播放中每 15 秒与退出时落盘，重开续播（离结尾不足 10 秒或已看完则从头）
+- 窗口尺寸按内容分辨率夹取：不足 1080p 拉到 1080 高，超过 2K 压到 1440 高，比例始终锁视频，同一支片子只调一次
 
 ## 构建（Windows）
 
@@ -59,6 +63,29 @@ $env:GP_GCC = "C:\path\to\w64devkit\bin\gcc.exe"
 
 产物 `glassplayer.exe` 依赖同目录下的 `libmpv-2.dll`，分发时一起带走。
 
+## 图标与安装（Windows）
+
+图标资源在仓库里：
+
+- `app.ico`：多尺寸（256/128/64/48/32/16），由 `_dev/icon` 从一张 PNG 裁边缩放生成
+  （`go run ./_dev/icon <源图.png> app.ico`）
+- `app.rc`：图标 ID 1 + 版本信息（产品名 C.player）
+- `rsrc_windows_amd64.syso`：`windres` 编译出的资源对象，`go build` 会自动链接进 exe
+  （重新生成：`windres -i app.rc -o rsrc_windows_amd64.syso -O coff`）
+
+`build.ps1` 用 `-H windowsgui` 链接，双击不会闪控制台窗口。
+
+安装到正式目录并登记「打开方式」：
+
+```powershell
+.\install.ps1                          # 复制到 D:\0_app\播放_C.player\C.player.exe 并登记
+.\install.ps1 -Dir "E:\某个目录"        # 装到别处
+.\install.ps1 -Unregister              # 撤销登记
+```
+
+登记只写当前用户（`HKCU\Software\Classes`），不碰默认关联：在 15 个视频扩展名的
+`OpenWithProgids` 和 `Applications\C.player.exe` 下挂一条，右键 → 打开方式 → 选择其他应用
+（或双击未关联文件时系统的「选择一个应用」）里就会出现 C.player，图标即 exe 内嵌的那枚。
 ## 快捷键
 
 | 键 | 作用 |
@@ -89,6 +116,7 @@ $env:GP_GCC = "C:\path\to\w64devkit\bin\gcc.exe"
 | `text.go` | 字体光栅化 + R8 纹理缓存（按字号/文本缓存，FIFO 淘汰） |
 | `window_windows.go` | Win32 子类化：无边框、缩放边、拖拽带、按钮区、DWM 圆角 |
 | `window_darwin.go/.c` | AppKit 全尺寸内容视图（未验证） |
+| `resume.go` | 播放位置记忆（读写 JSON） |
 | `window_other.go` | 其它平台桩 |
 
 ## 已知限制
