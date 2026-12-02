@@ -309,6 +309,9 @@ func (p *Player) SeekRelative(d float64) {
 
 func (p *Player) SetVolume(v float64) { p.setS("volume", ftoa(v)) }
 
+// SetSpeed 设置播放速度（1 = 原速）。
+func (p *Player) SetSpeed(v float64) { p.setS("speed", ftoa(v)) }
+
 func (p *Player) Tracks() []Track {
 	n := int(p.getI("track-list/count"))
 	var out []Track

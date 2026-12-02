@@ -91,9 +91,11 @@ type App struct {
 	resumeAt float64
 	lastSave time.Time
 
-	// 画面内拖拽移动窗口
+	// 画面内拖拽移动窗口 / 长按加速
 	holdDrag  bool
 	dragMoved bool
+	turbo     bool
+	pressAt   time.Time
 	pressX    float32
 	pressY    float32
 
@@ -372,6 +374,7 @@ func (a *App) OnCursor(x, y float64) {
 		dy := a.my - a.pressY
 		if dx*dx+dy*dy > 25*a.scale*a.scale {
 			a.dragMoved = true
+			a.endTurbo()
 			startWindowDrag()
 		}
 	}
@@ -402,7 +405,9 @@ func (a *App) OnMouseButton(button glfw.MouseButton, action glfw.Action) {
 		}
 		if a.holdDrag {
 			a.holdDrag = false
-			if !a.dragMoved {
+			if a.turbo {
+				a.endTurbo() // 长按加速松手：回到原速，不算点击
+			} else if !a.dragMoved {
 				a.player.TogglePause() // 只是点了一下画面
 			}
 			a.dragMoved = false
@@ -448,7 +453,24 @@ func (a *App) OnMouseButton(button glfw.MouseButton, action glfw.Action) {
 	// 点击画面：先记下按下位置，松手时没移动就切换播放/暂停，移动了就是拖窗口
 	a.holdDrag = true
 	a.dragMoved = false
+	a.pressAt = time.Now()
+	debugf("press: holdDrag start")
 	a.pressX, a.pressY = a.mx, a.my
+}
+
+// 长按画面 0.45 秒进入 1.5 倍速，松手回到原速。
+const (
+	turboDelay = 450 * time.Millisecond
+	turboSpeed = 1.5
+)
+
+func (a *App) endTurbo() {
+	if !a.turbo {
+		return
+	}
+	a.turbo = false
+	a.player.SetSpeed(1)
+	debugf("turbo: back to 1x")
 }
 
 func (a *App) trackFraction(x float32) float64 {
@@ -615,6 +637,14 @@ func (a *App) Frame(now time.Time, dt float32) {
 	// 播放中每 15 秒记一次位置
 	if a.curFile != "" && now.Sub(a.lastSave) > 15*time.Second {
 		a.savePosition()
+	}
+
+	// 按住画面不动超过 0.45 秒 → 1.5 倍速（松手在 OnMouseButton 里还原）
+	if a.holdDrag && !a.dragMoved && !a.turbo && !a.player.Paused() &&
+		now.Sub(a.pressAt) > turboDelay {
+		a.turbo = true
+		a.player.SetSpeed(turboSpeed)
+		debugf("turbo: 1.5x")
 	}
 	if a.fb == nil {
 		a.fb = newFramebuffer(a.fbW, a.fbH)

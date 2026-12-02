@@ -1,14 +1,18 @@
-# 安装 C.player：把 exe 放进指定目录，并在当前用户下登记「打开方式」条目。
+# 安装 C.player：把 exe 放进指定目录，登记「打开方式」，并接管视频格式的默认打开。
 #
 # 用法：
-#   .\install.ps1                 # 安装 + 登记
-#   .\install.ps1 -Unregister     # 只撤销登记
+#   .\install.ps1                 # 安装 + 登记 + 接管默认（mp4/mkv/...）
+#   .\install.ps1 -NoDefault      # 只登记「打开方式」，不改默认程序
+#   .\install.ps1 -Unregister     # 撤销上面所有登记，并把默认改回系统询问
 #
-# 不设默认打开程序，也不接管任何扩展名的默认关联：
-# 只在 .mp4/.mkv/... 的「打开方式」候选里出现（右键 → 打开方式 → 选择其他应用）。
+# 只写当前用户（HKCU），不需要管理员。接管做法是：
+#   1) HKCU\Software\Classes\.<ext> 默认值指向 C.player.Video
+#   2) 删掉该扩展名已有的 UserChoice（Windows 会拿它压过 Classes 默认）
+#   3) 在「默认应用」里登记 Capabilities，方便在设置里一键改回/改到 C.player
 
 param(
     [string]$Dir = "D:\0_app\播放_C.player",
+    [switch]$NoDefault,
     [switch]$Unregister
 )
 
@@ -26,15 +30,127 @@ function Notify-Shell {
     [W.Shell]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero) # SHCNE_ASSOCCHANGED
 }
 
+# Windows 给 UserChoice 校验的哈希。算法来自 Firefox 的实现
+# (browser/components/shell/WindowsUserChoice.cpp)：把「扩展名 + 用户 SID + ProgID
+# + UserChoice 键时间的 FILETIME 高低位(8位十六进制) + 那句固定 experience 串」
+# 转小写后按 UTF-16 编码，先 MD5 拿到两个种子，再按两个校验块滚动混淆，最后 8 字节 Base64。
+Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Security.Cryptography;
+using System.Runtime.InteropServices;
+
+public static class WinUserChoiceHash {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct FILETIME { public uint low; public uint high; }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern int RegOpenKeyEx(IntPtr hKey, string subKey, int opts, int rights, out IntPtr phk);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern int RegQueryInfoKey(IntPtr hKey, IntPtr cls, IntPtr clsLen, IntPtr res,
+        out int subKeys, out int maxSubKeyLen, out int maxClassLen, out int values,
+        out int maxValueNameLen, out int maxValueLen, IntPtr secDesc, out FILETIME lastWrite);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern int RegCloseKey(IntPtr hKey);
+
+    // UserChoice 键的最后写入时间（注册表里是 UTC 的 FILETIME）
+    public static long KeyFileTime(string subKey) {
+        IntPtr hk;
+        int rc = RegOpenKeyEx(new IntPtr(unchecked((int)0x80000001)), subKey, 0, 0x20019, out hk);
+        if (rc != 0) throw new Exception("RegOpenKeyEx failed: " + rc);
+        FILETIME ft;
+        rc = RegQueryInfoKey(hk, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out _, out _, out _, out _, out _, out _, IntPtr.Zero, out ft);
+        RegCloseKey(hk);
+        if (rc != 0) throw new Exception("RegQueryInfoKey failed: " + rc);
+        return ((long)ft.high << 32) | ft.low;
+    }
+
+    static uint WordSwap(uint v) { return (v >> 16) | (v << 16); }
+
+    public static string Compute(string ext, string sid, string progId, long ft) {
+        const string exp = "User Choice set via Windows User Experience {D18B6DD5-6124-4341-9318-804003BAFA0B}";
+        uint high = (uint)(ft >> 32);
+        uint low  = (uint)(ft & 0xFFFFFFFFL);
+        string s = ext + sid + progId + high.ToString("x8") + low.ToString("x8") + exp;
+        s = s.ToLowerInvariant();
+
+        byte[] bytes = Encoding.Unicode.GetBytes(s + "\0");
+        byte[] md5;
+        using (var m = MD5.Create()) { md5 = m.ComputeHash(bytes); }
+        uint m0 = BitConverter.ToUInt32(md5, 0);
+        uint m1 = BitConverter.ToUInt32(md5, 4);
+
+        uint[][] c0 = {
+            new uint[] { m0 | 1, 0xCF98B111u, 0x87085B9Fu, 0x12CEB96Du, 0x257E1D83u },
+            new uint[] { m1 | 1, 0xA27416F5u, 0xD38396FFu, 0x7C932B89u, 0xBFA49F69u }
+        };
+        uint[][] c1 = {
+            new uint[] { m0 | 1, 0xEF0569FBu, 0x689B6B9Fu, 0x79F8A395u, 0xC3EFEA97u },
+            new uint[] { m1 | 1, 0xC31713DBu, 0xDDCD1F0Fu, 0x59C3AF2Du, 0x35BD1EC9u }
+        };
+
+        uint h0 = 0, h1 = 0, h0Acc = 0, h1Acc = 0;
+        int blocks = bytes.Length / 8;
+        for (int i = 0; i < blocks; i++) {
+            for (int j = 0; j < 2; j++) {
+                uint input = BitConverter.ToUInt32(bytes, (i * 2 + j) * 4);
+                uint[] a = c0[j], b = c1[j];
+
+                h0 += input;
+                h0 *= a[0];
+                h0 = WordSwap(h0) * a[1];
+                h0 = WordSwap(h0) * a[2];
+                h0 = WordSwap(h0) * a[3];
+                h0 = WordSwap(h0) * a[4];
+                h0Acc += h0;
+
+                h1 += input;
+                h1 = WordSwap(h1) * b[1] + h1 * b[0];
+                h1 = (h1 >> 16) * b[2] + h1 * b[3];
+                h1 = WordSwap(h1) * b[4] + h1;
+                h1Acc += h1;
+            }
+        }
+
+        byte[] outb = new byte[8];
+        Buffer.BlockCopy(BitConverter.GetBytes(h0 ^ h1), 0, outb, 0, 4);
+        Buffer.BlockCopy(BitConverter.GetBytes(h0Acc ^ h1Acc), 0, outb, 4, 4);
+        return Convert.ToBase64String(outb);
+    }
+}
+'@
+
+function Get-UserChoiceHash([string]$ext, [string]$progId, [long]$fileTime) {
+    $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    return [WinUserChoiceHash]::Compute($ext, $sid, $progId, $fileTime)
+}
+
+# 键时间截到分钟（秒、毫秒归零），与系统校验时的取整方式一致
+function Get-KeyMinuteTime([string]$subKey) {
+    $ft = [WinUserChoiceHash]::KeyFileTime($subKey)
+    $dt = [DateTime]::FromFileTimeUtc($ft)
+    $dt = $dt.AddSeconds(-$dt.Second).AddTicks(-($dt.Ticks % 10000000))
+    return $dt.ToFileTimeUtc()
+}
+
+$cls = "HKCU:\Software\Classes"
+$userChoiceRoot = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts"
+
 if ($Unregister) {
-    $cls = "HKCU:\Software\Classes"
     Remove-Item -LiteralPath "$cls\Applications\$exeName" -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath "$cls\$progId" -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath "HKCU:\Software\$appName" -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-ItemProperty -LiteralPath "HKCU:\Software\RegisteredApplications" -Name $appName -ErrorAction SilentlyContinue
     foreach ($e in $exts) {
         Remove-ItemProperty -LiteralPath "$cls\$e\OpenWithProgids" -Name $progId -ErrorAction SilentlyContinue
+        $k = "$cls\$e"
+        if ((Test-Path -LiteralPath $k) -and (Get-Item -LiteralPath $k).GetValue("") -eq $progId) {
+            Remove-ItemProperty -LiteralPath $k -Name "(default)" -ErrorAction SilentlyContinue
+        }
+        Remove-Item -LiteralPath "$userChoiceRoot\$e\UserChoice" -Force -ErrorAction SilentlyContinue
     }
     Notify-Shell
-    Write-Host "已撤销「打开方式」登记" -ForegroundColor Yellow
+    Write-Host "已撤销登记与默认接管" -ForegroundColor Yellow
     return
 }
 
@@ -51,8 +167,7 @@ Copy-Item -LiteralPath $srcExe -Destination $dstExe -Force
 Copy-Item -LiteralPath $srcDll -Destination (Join-Path $Dir "libmpv-2.dll") -Force
 Write-Host "已安装：$dstExe" -ForegroundColor Green
 
-# 2) 登记「打开方式」
-$cls = "HKCU:\Software\Classes"
+# 2) 「打开方式」候选
 $appKey = "$cls\Applications\$exeName"
 New-Item -ItemType Directory -Force -Path $appKey, "$appKey\shell\open\command", "$appKey\DefaultIcon", "$appKey\SupportedTypes" | Out-Null
 New-ItemProperty -LiteralPath $appKey -Name "FriendlyAppName" -Value $appName -PropertyType String -Force | Out-Null
@@ -69,12 +184,51 @@ New-ItemProperty -LiteralPath $progKey -Name "FriendlyTypeName" -Value "$appName
 Set-Item -LiteralPath "$progKey\DefaultIcon" -Value "`"$dstExe`",0"
 Set-Item -LiteralPath "$progKey\shell\open\command" -Value "`"$dstExe`" `"%1`""
 
-# 候选列表：各扩展名挂上 OpenWithProgids，不动默认值
 foreach ($e in $exts) {
     $ow = "$cls\$e\OpenWithProgids"
     New-Item -ItemType Directory -Force -Path $ow | Out-Null
     New-ItemProperty -LiteralPath $ow -Name $progId -Value "" -PropertyType String -Force | Out-Null
 }
 
+# 3) 在「默认应用」里登记（Capabilities），设置页可直接把视频格式指给 C.player
+$cap = "HKCU:\Software\$appName\Capabilities"
+$fa = "$cap\FileAssociations"
+New-Item -ItemType Directory -Force -Path $cap, $fa | Out-Null
+New-ItemProperty -LiteralPath $cap -Name "ApplicationName" -Value $appName -PropertyType String -Force | Out-Null
+New-ItemProperty -LiteralPath $cap -Name "ApplicationDescription" -Value "$appName 视频播放器" -PropertyType String -Force | Out-Null
+New-ItemProperty -LiteralPath $cap -Name "ApplicationIcon" -Value "`"$dstExe`",0" -PropertyType String -Force | Out-Null
+foreach ($e in $exts) {
+    New-ItemProperty -LiteralPath $fa -Name $e -Value $progId -PropertyType String -Force | Out-Null
+}
+New-Item -ItemType Directory -Force -Path "HKCU:\Software\RegisteredApplications" | Out-Null
+New-ItemProperty -LiteralPath "HKCU:\Software\RegisteredApplications" -Name $appName -Value "Software\$appName\Capabilities" -PropertyType String -Force | Out-Null
+
+# 4) 接管默认打开
+if (-not $NoDefault) {
+    foreach ($e in $exts) {
+        $k = "$cls\$e"
+        New-Item -ItemType Directory -Force -Path $k | Out-Null
+        Set-Item -LiteralPath $k -Value $progId
+        # Windows 真正认的是 UserChoice，且只接受带哈希的条目：
+        # 删掉再按官方算法重写一条指向 C.player 的，默认打开才会真的切过来
+        $fk = "$userChoiceRoot\$e"
+        New-Item -ItemType Directory -Force -Path $fk | Out-Null
+        $uk = "$fk\UserChoice"
+        if (Test-Path -LiteralPath $uk) { Remove-Item -LiteralPath $uk -Force -ErrorAction SilentlyContinue }
+        New-Item -ItemType Directory -Force -Path $uk | Out-Null
+        New-ItemProperty -LiteralPath $uk -Name "ProgId" -Value $progId -PropertyType String -Force | Out-Null
+        # 哈希按「UserChoice 键的最后写入时间（截到分钟）」算；写完如果跨了分钟就重算
+        $rel = "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$e\UserChoice"
+        for ($try = 0; $try -lt 4; $try++) {
+            $t = Get-KeyMinuteTime $rel
+            New-ItemProperty -LiteralPath $uk -Name "Hash" -Value (Get-UserChoiceHash $e $progId $t) -PropertyType String -Force | Out-Null
+            if ((Get-KeyMinuteTime $rel) -eq $t) { break }
+        }
+    }
+    Write-Host "已接管 $($exts.Count) 个视频格式的默认打开" -ForegroundColor Green
+} else {
+    Write-Host "只登记了「打开方式」，未改默认程序（-NoDefault）" -ForegroundColor Yellow
+}
+
 Notify-Shell
-Write-Host "已在「打开方式」登记 $appName（$($exts.Count) 个视频格式，未改默认关联）" -ForegroundColor Green
+Write-Host "完成。若系统仍用旧程序打开，去 设置 → 应用 → 默认应用 里把 $appName 设为视频默认。" -ForegroundColor Green

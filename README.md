@@ -75,17 +75,22 @@ $env:GP_GCC = "C:\path\to\w64devkit\bin\gcc.exe"
 
 `build.ps1` 用 `-H windowsgui` 链接，双击不会闪控制台窗口。
 
-安装到正式目录并登记「打开方式」：
+安装到正式目录、登记「打开方式」并接管默认：
 
 ```powershell
-.\install.ps1                          # 复制到 D:\0_app\播放_C.player\C.player.exe 并登记
+.\install.ps1                          # 复制到 D:\0_app\播放_C.player\C.player.exe，登记并接管 15 个视频格式
+.\install.ps1 -NoDefault               # 只登记「打开方式」，不动默认程序
 .\install.ps1 -Dir "E:\某个目录"        # 装到别处
 .\install.ps1 -Unregister              # 撤销登记
 ```
 
-登记只写当前用户（`HKCU\Software\Classes`），不碰默认关联：在 15 个视频扩展名的
-`OpenWithProgids` 和 `Applications\C.player.exe` 下挂一条，右键 → 打开方式 → 选择其他应用
-（或双击未关联文件时系统的「选择一个应用」）里就会出现 C.player，图标即 exe 内嵌的那枚。
+登记只写当前用户（`HKCU\Software\Classes`）：在 15 个视频扩展名的 `OpenWithProgids`
+和 `Applications\C.player.exe` 下挂一条，右键 → 打开方式 → 选择其他应用里就会出现 C.player。
+
+接管默认另写 `HKCU\...\Explorer\FileExts\<ext>\UserChoice`。Windows 只认带哈希的条目，
+哈希算法照 Firefox 的实现来：`扩展名 + 用户 SID + ProgID + 键时间 FILETIME 高低位(8 位十六进制)
++ 固定 experience 串`，转小写后按 UTF-16 取先 MD5、再两路滚动混淆，8 字节 Base64；键时间截到分钟，
+所以写完要回头核对键时间，跨分钟就重算一遍。实测 mp4 / mkv 双击直接进 C.player，系统不再改回。
 ## 快捷键
 
 | 键 | 作用 |
@@ -96,7 +101,7 @@ $env:GP_GCC = "C:\path\to\w64devkit\bin\gcc.exe"
 | `M` | 静音 |
 | `Esc` | 关闭菜单 / 退出全屏 |
 
-也支持把视频文件直接拖进窗口。
+也支持把视频文件直接拖进窗口；按住画面超过 0.45 秒会进入 1.5 倍速，松手回到 1 倍速。
 
 ## macOS
 
