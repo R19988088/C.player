@@ -26,12 +26,12 @@ const (
 	GWL_STYLE        = ^uintptr(15) // -16
 	GWL_WNDPROC      = ^uintptr(3)  // -4
 
-	wsCaption     = 0x00C00000
-	wsThickFrame  = 0x00040000
-	wsSysMenu     = 0x00080000
-	wsMinimizeBox = 0x00020000
-	wsMaximizeBox = 0x00010000
-	wsPopup       = 0x80000000
+	wsCaption          = 0x00C00000
+	wsThickFrame       = 0x00040000
+	wsSysMenu          = 0x00080000
+	wsMinimizeBox      = 0x00020000
+	wsMaximizeBox      = 0x00010000
+	wsPopup            = 0x80000000
 	wsOverlappedWindow = 0x00CF0000
 
 	swpNoSize       = 0x0001
@@ -40,22 +40,22 @@ const (
 	swpNoActivate   = 0x0010
 	swpFrameChanged = 0x0020
 
-	HTCLIENT           = 1
-	HTCAPTION          = 2
-	HTLEFT             = 10
-	HTRIGHT            = 11
-	HTTOP              = 12
-	HTTOPLEFT          = 13
-	HTTOPRIGHT         = 14
-	HTBOTTOM           = 15
-	HTBOTTOMLEFT       = 16
-	HTBOTTOMRIGHT      = 17
-	HTTRANSPARENT      = ^uintptr(0) // -1，返回时会截断为 32 位
-	WM_CONTEXTMENU     = 0x007B
-	WM_SIZE            = 0x0005
-	wmNCLButtonDown    = 0x00A1
-	htCaption          = 2
-	WM_SIZING          = 0x0214
+	HTCLIENT        = 1
+	HTCAPTION       = 2
+	HTLEFT          = 10
+	HTRIGHT         = 11
+	HTTOP           = 12
+	HTTOPLEFT       = 13
+	HTTOPRIGHT      = 14
+	HTBOTTOM        = 15
+	HTBOTTOMLEFT    = 16
+	HTBOTTOMRIGHT   = 17
+	HTTRANSPARENT   = ^uintptr(0) // -1，返回时会截断为 32 位
+	WM_CONTEXTMENU  = 0x007B
+	WM_SIZE         = 0x0005
+	wmNCLButtonDown = 0x00A1
+	htCaption       = 2
+	WM_SIZING       = 0x0214
 
 	WMSZ_LEFT        = 1
 	WMSZ_RIGHT       = 2
@@ -66,10 +66,10 @@ const (
 	WMSZ_BOTTOMLEFT  = 7
 	WMSZ_BOTTOMRIGHT = 8
 
-	sizeMinimized = 1
-	sizeMaximized = 2
-	sizeRestored  = 0
-	titleBarDragHeight = 34.0        // 顶部可拖拽带高度（内容区像素）
+	sizeMinimized      = 1
+	sizeMaximized      = 2
+	sizeRestored       = 0
+	titleBarDragHeight = 34.0 // 顶部可拖拽带高度（内容区像素）
 	winButtonsWidth    = 138.0
 	winButtonsHeight   = 32.0
 )
@@ -78,21 +78,22 @@ var (
 	user32 = windows.NewLazySystemDLL("user32.dll")
 	dwmapi = windows.NewLazySystemDLL("dwmapi.dll")
 
-	procGetWindowLongPtrW     = user32.NewProc("GetWindowLongPtrW")
-	procGetWindowRectW        = user32.NewProc("GetWindowRect")
-	procGetSystemMetrics      = user32.NewProc("GetSystemMetrics")
-	procSetWindowLongPtrW     = user32.NewProc("SetWindowLongPtrW")
-	procCallWindowProcW       = user32.NewProc("CallWindowProcW")
-	procGetClientRect         = user32.NewProc("GetClientRect")
-	procScreenToClient        = user32.NewProc("ScreenToClient")
-	procIsZoomed              = user32.NewProc("IsZoomed")
-	procMonitorFromWindow     = user32.NewProc("MonitorFromWindow")
-	procGetMonitorInfoW       = user32.NewProc("GetMonitorInfoW")
-	procFindWindowW           = user32.NewProc("FindWindowW")
-	procSetWindowPos          = user32.NewProc("SetWindowPos")
-	procDwmSetWindowAttribute = dwmapi.NewProc("DwmSetWindowAttribute")
-	procSendMessageW          = user32.NewProc("SendMessageW")
-	procReleaseCapture        = user32.NewProc("ReleaseCapture")
+	procGetWindowLongPtrW            = user32.NewProc("GetWindowLongPtrW")
+	procGetWindowRectW               = user32.NewProc("GetWindowRect")
+	procGetSystemMetrics             = user32.NewProc("GetSystemMetrics")
+	procSetWindowLongPtrW            = user32.NewProc("SetWindowLongPtrW")
+	procCallWindowProcW              = user32.NewProc("CallWindowProcW")
+	procGetClientRect                = user32.NewProc("GetClientRect")
+	procScreenToClient               = user32.NewProc("ScreenToClient")
+	procIsZoomed                     = user32.NewProc("IsZoomed")
+	procMonitorFromWindow            = user32.NewProc("MonitorFromWindow")
+	procGetMonitorInfoW              = user32.NewProc("GetMonitorInfoW")
+	procFindWindowW                  = user32.NewProc("FindWindowW")
+	procSetWindowPos                 = user32.NewProc("SetWindowPos")
+	procWindowFromPoint              = user32.NewProc("WindowFromPoint")
+	procDwmSetWindowAttribute        = dwmapi.NewProc("DwmSetWindowAttribute")
+	procSendMessageW                 = user32.NewProc("SendMessageW")
+	procReleaseCapture               = user32.NewProc("ReleaseCapture")
 	procDwmExtendFrameIntoClientArea = dwmapi.NewProc("DwmExtendFrameIntoClientArea")
 )
 
@@ -252,6 +253,40 @@ func findHWND() uintptr {
 
 // contextMenuHook 由 UI 安装：窗口过程收到 WM_CONTEXTMENU 时回调（屏幕坐标）。
 var contextMenuHook func(x, y int32)
+
+// winButtonHit 由 UI 安装：自绘窗口按钮的命中判定（物理像素，窗口内容区坐标）。
+// 命中区必须和真正画出来的矩形一致，否则点按钮边缘会变成拖窗口。
+var winButtonHit func(x, y float64) bool
+
+func installWinButtonHit(f func(x, y float64) bool) { winButtonHit = f }
+
+// cursorProbe 返回光标在内容区里的位置（物理像素）以及它是否悬在窗口上。
+// 用 GetCursorPos 定位，再结合 GLFW 的 hover 状态：只要光标真的在内容区里，
+// 就不算离开——避免窗口被别的窗口压住时控制栏突然消失。
+func cursorProbe(win *glfw.Window) (float64, float64, bool) {
+	if winHWND == 0 {
+		return 0, 0, false
+	}
+	var pt winPoint
+	if ok, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt))); ok == 0 {
+		return 0, 0, false
+	}
+	// WindowFromPoint(POINT)：POINT 按值传，两个 int32 打包进一个 64 位寄存器
+	packed := uintptr(uint64(uint32(pt.X)) | uint64(uint32(pt.Y))<<32)
+	top, _, _ := procWindowFromPoint.Call(packed)
+	if ok, _, _ := procScreenToClient.Call(winHWND, uintptr(unsafe.Pointer(&pt))); ok == 0 {
+		return 0, 0, false
+	}
+	var rc winRect
+	procGetClientRect.Call(winHWND, uintptr(unsafe.Pointer(&rc)))
+	if pt.X < 0 || pt.Y < 0 || pt.X >= rc.Right || pt.Y >= rc.Bottom {
+		return 0, 0, false
+	}
+	if top == winHWND || win.GetAttrib(glfw.Hovered) != 0 {
+		return float64(pt.X), float64(pt.Y), true
+	}
+	return 0, 0, false
+}
 
 // aspectFn 返回视频的显示比例；resizePaint 在窗口尺寸变化时立刻画一帧。
 var (
@@ -431,8 +466,14 @@ func hitTest(hwnd, lParam uintptr) uintptr {
 		}
 	}
 
-	// 自绘的窗口按钮区域交给 GL 处理
-	if px >= cw-winButtonsWidth*winScale && py <= winButtonsHeight*winScale {
+	// 自绘的窗口按钮区域交给 GL 处理（命中区来自 UI 的真实矩形）
+	hitBtn := false
+	if winButtonHit != nil {
+		hitBtn = winButtonHit(px, py)
+	} else {
+		hitBtn = px >= cw-winButtonsWidth*winScale && py <= winButtonsHeight*winScale
+	}
+	if hitBtn {
 		return HTCLIENT
 	}
 

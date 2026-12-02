@@ -35,28 +35,29 @@ type App struct {
 	win    *glfw.Window
 	player *Player
 
-	quad   *Quad
-	glass  *GlassRenderer
-	text   *TextRenderer
-	progV  *Program
-	fb     *Framebuffer
-	fbW    int32
-	fbH    int32
-	totW   int32 // 整窗尺寸（= 内容 + 两侧投影留白）
-	totH   int32
-	mg     int32 // 投影留白（物理像素）
-	scale  float32
-	winW   int32
-	winH   int32
+	quad  *Quad
+	glass *GlassRenderer
+	text  *TextRenderer
+	progV *Program
+	fb    *Framebuffer
+	fbW   int32
+	fbH   int32
+	totW  int32 // 整窗尺寸（= 内容 + 两侧投影留白）
+	totH  int32
+	mg    int32 // 投影留白（物理像素）
+	scale float32
+	winW  int32
+	winH  int32
 
 	// 鼠标 / 交互状态
 	mx, my       float32
-	inWindow     bool
+	inWindow     bool // 光标确实在窗口内容区（每帧从系统核验，不是“曾经进来过”）
 	barHover     bool
 	trackHover   bool
 	playHover    bool
 	lastMove     time.Time
-	barT         float32 // 控制栏显示进度 0..1
+	pointerSeen  time.Time // 最后一次确认“光标在窗口里”的时刻（用于渐隐的缓冲）
+	barT         float32   // 控制栏显示进度 0..1
 	menuOpen     bool
 	menuX, menuY float32
 	items        []menuItem
@@ -69,12 +70,13 @@ type App struct {
 	rippleT []float32
 
 	// 布局缓存（fb 像素，左上角原点）
-	bar        [4]float32
-	track      [4]float32
-	play       [4]float32
-	menuRect   [4]float32
-	menuItemR  [][4]float32
-	winBtnR    [][4]float32
+	bar         [4]float32
+	track       [4]float32
+	trackHit    [4]float32 // 进度条命中区（比画出来的线宽一圈）
+	play        [4]float32
+	menuRect    [4]float32
+	menuItemR   [][4]float32
+	winBtnR     [][4]float32
 	winBtnHover int
 
 	fsX, fsY, fsW, fsH int
@@ -103,8 +105,8 @@ type App struct {
 	title  string
 	titleT float32
 
-	frames int
-	fps    float64
+	frames  int
+	fps     float64
 	lastFPS time.Time
 }
 
@@ -125,11 +127,16 @@ func NewApp(win *glfw.Window, p *Player) (*App, error) {
 	app := &App{
 		win: win, player: p, quad: quad, glass: gr, text: tx, progV: pv,
 		lastMove: time.Now(), lastFPS: time.Now(),
-		menuHover: -1, winBtnHover: -1,
+		pointerSeen: time.Now(),
+		menuHover:   -1, winBtnHover: -1,
 		resume: newResumeStore(),
 	}
 	installContextMenu(app)
 	installResizeHooks(func() float64 { return app.ar }, app.paintDuringResize)
+	// 窗口过程用它判断“这一点是不是自绘的窗口按钮”，避免按钮边缘被当成拖拽带
+	installWinButtonHit(func(x, y float64) bool {
+		return app.winBtnAt(float32(x), float32(y)) >= 0
+	})
 	return app, nil
 }
 
@@ -181,7 +188,7 @@ func (a *App) restorePosition() {
 func (a *App) layout() {
 	s := a.scale
 	W, H := float32(a.fbW), float32(a.fbH)
-	ps := float32(42) * s                 // 圆按钮直径
+	ps := float32(42) * s // 圆按钮直径
 	padBottom := float32(10) * s
 
 	// 一条进度线 + 下面居中的一个圆按钮，没有面板
@@ -190,11 +197,13 @@ func (a *App) layout() {
 		th = float32(9) * s
 	}
 	cy := H - padBottom - ps - float32(12)*s
-	tw := W * 0.8                       // 宽度取窗口的 80%，居中
+	tw := W * 0.8 // 宽度取窗口的 80%，居中
 	tx := (W - tw) * 0.5
 	a.track = [4]float32{tx, cy - th*0.5, tx + tw, cy + th*0.5}
+	// 命中区比细线宽一圈，光标在线上方几像素也算
+	a.trackHit = [4]float32{tx - 8*s, cy - th*0.5 - 12*s, tx + tw + 8*s, cy + th*0.5 + 12*s}
 
-	px := (W - ps) * 0.5                 // 播放按钮居中
+	px := (W - ps) * 0.5 // 播放按钮居中
 	py := H - padBottom - ps
 	a.play = [4]float32{px, py, px + ps, py + ps}
 
@@ -360,11 +369,30 @@ func (a *App) winBtnAt(x, y float32) int {
 
 // ------------------------------------------------------------------ 输入
 
+// cursorToFB 把 GLFW 报的光标位置（窗口内容区逻辑坐标）换算成帧缓冲像素。
+// Windows 上两者相等；macOS 的点坐标要乘 Retina 倍率，否则悬停永远对不上。
+func cursorToFB(win *glfw.Window, x, y float64) (float64, float64) {
+	wx, wy := win.GetSize()
+	fx, fy := win.GetFramebufferSize()
+	if wx <= 0 || wy <= 0 || fx <= 0 || fy <= 0 {
+		return x, y
+	}
+	return x * float64(fx) / float64(wx), y * float64(fy) / float64(wy)
+}
+
 func (a *App) OnCursor(x, y float64) {
 	// GLFW 给的是整窗坐标，UI 一律按内容区算
-	a.mx = float32(x) - float32(a.mg)
-	a.my = float32(y) - float32(a.mg)
+	fx, fy := cursorToFB(a.win, x, y)
+	if a.fbW > 0 && a.fbH > 0 {
+		if fx < 0 || fy < 0 || fx >= float64(a.fbW) || fy >= float64(a.fbH) {
+			a.setPointerOutside()
+			return
+		}
+		a.mx = float32(fx)
+		a.my = float32(fy)
+	}
 	a.inWindow = true
+	a.pointerSeen = time.Now()
 	a.lastMove = time.Now()
 
 	// 按住左键在画面里拖动 → 交给系统窗口管理器移动窗口；
@@ -378,6 +406,89 @@ func (a *App) OnCursor(x, y float64) {
 			startWindowDrag()
 		}
 	}
+}
+
+// OnCursorEnter 光标进入/离开内容区：离开时立刻清掉悬停状态，
+// 否则最后一次鼠标位置会一直“按在控制栏上”，控制栏和标题就再也收不回去。
+func (a *App) OnCursorEnter(entered bool) {
+	if entered {
+		if !a.inWindow {
+			a.inWindow = true
+			a.lastMove = time.Now()
+			a.pointerSeen = time.Now()
+		}
+		return
+	}
+	// 窗口过程的 HT 命中变化也可能触发 leave；以系统探针的结果为准
+	if _, _, inside := cursorProbe(a.win); !inside {
+		a.setPointerOutside()
+	}
+}
+
+func (a *App) setPointerOutside() {
+	if a.inWindow {
+		debugf("pointer: leave")
+	}
+	a.inWindow = false
+	a.barHover = false
+	a.trackHover = false
+	a.playHover = false
+	a.winBtnHover = -1
+	a.menuHover = -1
+}
+
+// updatePointer 每帧向系统核验光标：位置、是否真的悬在窗口上、是不是刚动过。
+func (a *App) updatePointer(now time.Time) {
+	x, y, inside := cursorProbe(a.win)
+	if !inside {
+		a.setPointerOutside()
+		return
+	}
+	if !a.inWindow {
+		a.inWindow = true
+		a.lastMove = now
+		a.pointerSeen = now
+		debugf("pointer: enter %.0f,%.0f", x, y)
+	}
+	if math.Abs(x-float64(a.mx)) > 0.5 || math.Abs(y-float64(a.my)) > 0.5 {
+		a.lastMove = now
+	}
+	a.pointerSeen = now
+	a.mx, a.my = float32(x), float32(y)
+}
+
+// updateHover 只用当前这一帧的光标位置做命中测试。
+// 不要缓存“上一帧 hover”：光标刚离开控制栏就点画面时，旧的 hover 会让点击落错地方。
+func (a *App) updateHover() {
+	in := a.inWindow
+	visible := a.barT > 0.02
+	a.barHover = in && visible && inside(a.bar, a.mx, a.my)
+	a.trackHover = in && (a.dragging || (visible && inside(a.trackHit, a.mx, a.my)))
+	a.playHover = in && a.barT > 0.2 && inside(a.play, a.mx, a.my)
+	a.winBtnHover = -1
+	if in && drawsWindowButtons() {
+		a.winBtnHover = a.winBtnAt(a.mx, a.my)
+	}
+	a.menuHover = -1
+	if in && a.menuOpen {
+		a.menuHover = a.itemAt(a.mx, a.my)
+	}
+}
+
+// pointerInControls 光标是否在控制栏的感应区（即使控制栏已经淡出）。
+// 已经显示时上沿多留一圈余量：光标擦着边缘走时不会一闪一闪。
+func (a *App) pointerInControls() bool {
+	if !a.inWindow {
+		return false
+	}
+	bar := a.bar
+	if a.barT > 0.02 {
+		bar[1] -= 28 * a.scale
+	}
+	if inside(bar, a.mx, a.my) {
+		return true
+	}
+	return inside(a.trackHit, a.mx, a.my)
 }
 
 func (a *App) OnMouseButton(button glfw.MouseButton, action glfw.Action) {
@@ -416,8 +527,10 @@ func (a *App) OnMouseButton(button glfw.MouseButton, action glfw.Action) {
 		return
 	}
 
-	// 按下
-	if drawsWindowButtons() {
+	// 按下：命中一律用当前光标位置现算，不看上一帧缓存的 hover。
+	// 光标刚移开控制栏就点画面时，旧的 hover 会把点击当成点进度条。
+	a.lastMove = time.Now()
+	if drawsWindowButtons() && a.inWindow {
 		if i := a.winBtnAt(a.mx, a.my); i >= 0 {
 			switch i {
 			case 0:
@@ -431,7 +544,7 @@ func (a *App) OnMouseButton(button glfw.MouseButton, action glfw.Action) {
 		}
 	}
 
-	if a.menuOpen {
+	if a.menuOpen && a.inWindow {
 		if i := a.itemAt(a.mx, a.my); i >= 0 {
 			a.applyItem(a.items[i])
 		}
@@ -439,15 +552,21 @@ func (a *App) OnMouseButton(button glfw.MouseButton, action glfw.Action) {
 		return
 	}
 
-	if a.barT > 0.05 && inside(a.play, a.mx, a.my) {
-		a.player.TogglePause()
-		a.spawnRipple((a.play[0]+a.play[2])*0.5, (a.play[1]+a.play[3])*0.5)
-		return
-	}
-	if a.barT > 0.05 && a.trackHover {
-		a.dragging = true
-		a.dragT = a.trackFraction(a.mx)
-		a.seekToDrag()
+	if a.inWindow && a.pointerInControls() {
+		if a.barT > 0.03 {
+			if inside(a.play, a.mx, a.my) {
+				a.player.TogglePause()
+				a.spawnRipple((a.play[0]+a.play[2])*0.5, (a.play[1]+a.play[3])*0.5)
+				return
+			}
+			if inside(a.trackHit, a.mx, a.my) {
+				a.dragging = true
+				a.dragT = a.trackFraction(a.mx)
+				a.seekToDrag()
+				return
+			}
+		}
+		// 控制栏还淡着时点进来：只把控制栏唤出来，不误触播放/暂停，也不拖窗口
 		return
 	}
 	// 点击画面：先记下按下位置，松手时没移动就切换播放/暂停，移动了就是拖窗口
@@ -604,6 +723,9 @@ func (p *Player) DisableSubChecked() { p.DisableSub() }
 // ------------------------------------------------------------------ 每帧
 
 func (a *App) Frame(now time.Time, dt float32) {
+	// 光标位置 / 是否还在窗口上，每帧向系统核验一次
+	a.updatePointer(now)
+
 	// 尺寸：contentScale 决定 UI 的像素密度（逻辑像素 → 物理像素）
 	fw, fh := a.win.GetFramebufferSize()
 	if a.forceW > 0 && a.forceH > 0 {
@@ -656,25 +778,54 @@ func (a *App) Frame(now time.Time, dt float32) {
 	a.glass.setSize(a.fbW, a.fbH)
 	a.layout()
 
-	// 控制栏自动隐藏
+	// 拖动进度条：跟手显示 + 节流跳转
+	if a.dragging {
+		a.dragT = a.trackFraction(a.mx)
+		if now.Sub(a.lastSeek) > 120*time.Millisecond {
+			a.seekToDrag()
+		}
+	}
+
+	// 控制栏自动隐藏：只有在光标真的还在窗口里时，才谈得上“保持显示”。
+	// 光标离开窗口（或窗口被别的窗口盖住、被移走）就收回去，标题同理。
 	playing := !a.player.Paused()
+	dur := a.player.Duration()
 	target := float32(0)
-	if !playing || a.barHover || a.dragging || a.menuOpen || a.trackHover || a.playHover ||
-		now.Sub(a.lastMove) < 2200*time.Millisecond {
-		target = 1
+	if dur > 0 {
+		switch {
+		case a.dragging:
+			// 拖进度条时即使把光标拖出窗口，控制栏也要跟着手
+			target = 1
+		case a.inWindow && (!playing || a.menuOpen || a.pointerInControls() ||
+			now.Sub(a.lastMove) < 2200*time.Millisecond):
+			target = 1
+		case !a.inWindow && now.Sub(a.pointerSeen) < 250*time.Millisecond:
+			// 刚离开窗口的一小段缓冲：控制栏从这里开始渐隐，而不是一下子断掉
+			target = 1
+		}
 	}
-	if a.player.Duration() <= 0 {
-		target = 0
+	// 出场比入场慢一点，收起来才像“渐隐”而不是“切断”
+	speed := float32(9)
+	if target < a.barT {
+		speed = 5.5
 	}
-	k := minf(1, dt*9)
+	k := minf(1, dt*speed)
 	a.barT += (target - a.barT) * k
 
-	// 顶部标题：光标划到窗口上沿时浮出来
+	// 顶部标题：光标划到窗口上沿时浮出来；鼠标离开窗口立刻收回去
+	titleZone := float32(78) * a.scale
+	if a.titleT > 0.02 {
+		titleZone = 92 * a.scale // 迟滞：光标在上沿边缘抖动时标题不闪
+	}
 	titleTarget := float32(0)
-	if a.title != "" && a.inWindow && a.my >= 0 && a.my < 78*a.scale {
+	if a.title != "" && a.inWindow && a.my >= 0 && a.my < titleZone {
 		titleTarget = 1
 	}
-	a.titleT += (titleTarget - a.titleT) * minf(1, dt*10)
+	titleSpeed := float32(10)
+	if titleTarget < a.titleT {
+		titleSpeed = 6
+	}
+	a.titleT += (titleTarget - a.titleT) * minf(1, dt*titleSpeed)
 	if a.titleT < 0.002 {
 		a.titleT = 0
 	}
@@ -688,23 +839,8 @@ func (a *App) Frame(now time.Time, dt float32) {
 		}
 	}
 
-	// hover 状态
-	a.barHover = a.barT > 0.02 && inside(a.bar, a.mx, a.my)
-	a.trackHover = a.barT > 0.02 && inside([4]float32{a.track[0] - 8, a.track[1] - 12, a.track[2] + 8, a.track[3] + 12}, a.mx, a.my)
-	a.playHover = a.barT > 0.2 && inside(a.play, a.mx, a.my)
-	a.winBtnHover = a.winBtnAt(a.mx, a.my)
-	if a.menuOpen {
-		a.menuHover = a.itemAt(a.mx, a.my)
-	}
-
-	// 拖动进度条：跟手显示 + 节流跳转
-	if a.dragging {
-		a.dragT = a.trackFraction(a.mx)
-		if now.Sub(a.lastSeek) > 120*time.Millisecond {
-			a.seekToDrag()
-		}
-	}
-
+	// hover 状态：用这一帧的光标位置重算，供控制栏高亮 / 窗口按钮变色
+	a.updateHover()
 	// 1) mpv 渲染视频到 FBO
 	a.fb.bind()
 	a.player.RenderFrame(a.fb.FBO, a.fbW, a.fbH)
@@ -737,7 +873,6 @@ func (a *App) Frame(now time.Time, dt float32) {
 	if drawsWindowButtons() {
 		a.drawWindowButtons()
 	}
-
 
 	// 开发用：把窗口内容读回来存成 PNG（不依赖屏幕截图）
 	if shot := os.Getenv("GLASSPLAYER_SHOT"); shot != "" && a.frames > 2 && a.barT > 0.85 {
@@ -782,6 +917,7 @@ func (a *App) paintDuringResize(cw, ch int32) {
 		debugf("resize paint %dx%d took %v", cw, ch, d)
 	}
 }
+
 // SetTitle 记下当前视频标题（文件名），用来在顶部浮出显示。
 func (a *App) SetTitle(path string) {
 	name := path
@@ -904,9 +1040,9 @@ func (a *App) drawBar() {
 	// ------------------------------------------------------- 播放/暂停（液态玻璃珠）
 	pb := [4]float32{a.play[0], a.play[1] + off, a.play[2], a.play[3] + off}
 	bs := defaultGlass()
-	bs.Shape = 1                                  // 球冠 = 真实的平凸透镜
+	bs.Shape = 1 // 球冠 = 真实的平凸透镜
 	bs.Radius = (pb[2] - pb[0]) * 0.5
-	bs.Thickness = bs.Radius * 0.72               // 冠高
+	bs.Thickness = bs.Radius * 0.72 // 冠高
 	bs.Bevel = 1
 	bs.Dome = 0
 	bs.Rough = 0.03

@@ -72,6 +72,7 @@ func main() {
 
 	debugf("stage: app ok")
 	win.SetCursorPosCallback(func(w *glfw.Window, x, y float64) { app.OnCursor(x, y) })
+	win.SetCursorEnterCallback(func(w *glfw.Window, entered bool) { app.OnCursorEnter(entered) })
 	win.SetMouseButtonCallback(func(w *glfw.Window, b glfw.MouseButton, a glfw.Action, m glfw.ModifierKey) {
 		app.OnMouseButton(b, a)
 	})
@@ -93,18 +94,27 @@ func main() {
 	debugf("stage: loop start")
 	nf := 0
 	for !win.ShouldClose() {
-		if nf < 4 { debugf("poll %d", nf) }
+		if nf < 4 {
+			debugf("poll %d", nf)
+		}
 		glfw.PollEvents()
-		if nf < 4 { debugf("poll done %d", nf) }
+		if nf < 4 {
+			debugf("poll done %d", nf)
+		}
 		now := time.Now()
 		dt := float32(now.Sub(last).Seconds())
 		if dt > 0.1 {
 			dt = 0.1
 		}
 		last = now
-		if nf < 4 { debugf("frame %d", nf) }
+		if nf < 4 {
+			debugf("frame %d", nf)
+		}
 		app.Frame(now, dt)
-		if nf < 4 { debugf("frame done %d", nf); nf++ }
+		if nf < 4 {
+			debugf("frame done %d", nf)
+			nf++
+		}
 		win.SwapBuffers()
 	}
 	app.savePosition()
@@ -112,10 +122,10 @@ func main() {
 
 func debugf(format string, a ...interface{}) {
 	if os.Getenv("GLASSPLAYER_DEBUG") != "" {
-	if len(a) == 0 {
-		fmt.Fprintln(os.Stderr, format)
-	} else {
-		fmt.Fprintf(os.Stderr, format+"\n", a...)
-	}
+		if len(a) == 0 {
+			fmt.Fprintln(os.Stderr, format)
+		} else {
+			fmt.Fprintf(os.Stderr, format+"\n", a...)
+		}
 	}
 }
