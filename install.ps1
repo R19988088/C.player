@@ -1,14 +1,15 @@
-# 安装 C.player：把 exe 放进指定目录，登记「打开方式」，并接管视频格式的默认打开。
+# 安装 C.player：把 exe 放进指定目录，登记「打开方式」，并接管视频/音频格式的默认打开。
 #
 # 用法：
-#   .\install.ps1                 # 安装 + 登记 + 接管默认（mp4/mkv/...）
+#   .\install.ps1                 # 安装 + 登记 + 接管默认（视频 + 音频）
 #   .\install.ps1 -NoDefault      # 只登记「打开方式」，不改默认程序
 #   .\install.ps1 -Unregister     # 撤销上面所有登记，并把默认改回系统询问
 #
 # 只写当前用户（HKCU），不需要管理员。接管做法是：
-#   1) HKCU\Software\Classes\.<ext> 默认值指向 C.player.Video
-#   2) 删掉该扩展名已有的 UserChoice（Windows 会拿它压过 Classes 默认）
+#   1) HKCU\Software\Classes\.<ext> 默认值指向 C.player.Video（视频）或 C.player.Audio（音频）
+#   2) 删掉该扩展名已有的 UserChoice（Windows 会拿它压过 Classes 默认），按官方哈希算法重写
 #   3) 在「默认应用」里登记 Capabilities，方便在设置里一键改回/改到 C.player
+# 文件图标藏在 exe 资源里：-101 = 视频文件图标，-102 = 音频文件图标（见 app.rc）。
 
 param(
     [string]$Dir = "D:\0_app\播放_C.player",
@@ -19,9 +20,29 @@ param(
 $ErrorActionPreference = "Stop"
 $appName = "C.player"
 $exeName = "C.player.exe"
-$progId  = "C.player.Video"
-$exts = ".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".m4v",
-        ".ts", ".m2ts", ".wmv", ".mpg", ".mpeg", ".rmvb", ".ogv", ".3gp"
+$videoProgId = "C.player.Video"
+$audioProgId = "C.player.Audio"
+$videoExts = ".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".m4v",
+             ".ts", ".m2ts", ".wmv", ".mpg", ".mpeg", ".rmvb", ".ogv", ".3gp"
+$audioExts = ".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".oga", ".opus",
+             ".wma", ".ape", ".aiff", ".aif", ".mka", ".wv", ".tta", ".tak",
+             ".dsf", ".dff", ".ac3", ".dts", ".amr", ".m4b", ".caf", ".mp2", ".mpa"
+$exts = $videoExts + $audioExts
+$videoIconId = 101
+$audioIconId = 102
+
+function Get-ProgIdForExt([string]$ext) {
+    if ($videoExts -contains $ext) { return $videoProgId }
+    return $audioProgId
+}
+
+# 只在键不存在时才建。注意不能对已存在的注册表键用 New-Item -Force：
+# PowerShell 会重建这个键，把里面已有的子键（别的程序的 OpenWithProgids 等）全删掉。
+function Ensure-Key([string]$path) {
+    if (-not (Test-Path -LiteralPath $path)) {
+        New-Item -ItemType Directory -Force -Path $path | Out-Null
+    }
+}
 
 function Notify-Shell {
     Add-Type -Namespace W -Name Shell -MemberDefinition @'
@@ -138,16 +159,29 @@ $userChoiceRoot = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\File
 
 if ($Unregister) {
     Remove-Item -LiteralPath "$cls\Applications\$exeName" -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath "$cls\$progId" -Recurse -Force -ErrorAction SilentlyContinue
+    foreach ($pid_ in $videoProgId, $audioProgId) {
+        Remove-Item -LiteralPath "$cls\$pid_" -Recurse -Force -ErrorAction SilentlyContinue
+    }
     Remove-Item -LiteralPath "HKCU:\Software\$appName" -Recurse -Force -ErrorAction SilentlyContinue
     Remove-ItemProperty -LiteralPath "HKCU:\Software\RegisteredApplications" -Name $appName -ErrorAction SilentlyContinue
     foreach ($e in $exts) {
-        Remove-ItemProperty -LiteralPath "$cls\$e\OpenWithProgids" -Name $progId -ErrorAction SilentlyContinue
-        $k = "$cls\$e"
-        if ((Test-Path -LiteralPath $k) -and (Get-Item -LiteralPath $k).GetValue("") -eq $progId) {
-            Remove-ItemProperty -LiteralPath $k -Name "(default)" -ErrorAction SilentlyContinue
+        foreach ($pid_ in $videoProgId, $audioProgId) {
+            Remove-ItemProperty -LiteralPath "$cls\$e\OpenWithProgids" -Name $pid_ -ErrorAction SilentlyContinue
         }
-        Remove-Item -LiteralPath "$userChoiceRoot\$e\UserChoice" -Force -ErrorAction SilentlyContinue
+        $k = "$cls\$e"
+        if (Test-Path -LiteralPath $k) {
+            $cur = (Get-Item -LiteralPath $k).GetValue("")
+            if ($cur -eq $videoProgId -or $cur -eq $audioProgId) {
+                Remove-ItemProperty -LiteralPath $k -Name "(default)" -ErrorAction SilentlyContinue
+            }
+        }
+        $uc = "$userChoiceRoot\$e\UserChoice"
+        if (Test-Path -LiteralPath $uc) {
+            $ucProg = (Get-ItemProperty -LiteralPath $uc -ErrorAction SilentlyContinue).ProgId
+            if ($ucProg -eq $videoProgId -or $ucProg -eq $audioProgId) {
+                Remove-Item -LiteralPath $uc -Force -ErrorAction SilentlyContinue
+            }
+        }
     }
     Notify-Shell
     Write-Host "已撤销登记与默认接管" -ForegroundColor Yellow
@@ -169,7 +203,7 @@ Write-Host "已安装：$dstExe" -ForegroundColor Green
 
 # 2) 「打开方式」候选
 $appKey = "$cls\Applications\$exeName"
-New-Item -ItemType Directory -Force -Path $appKey, "$appKey\shell\open\command", "$appKey\DefaultIcon", "$appKey\SupportedTypes" | Out-Null
+foreach ($p in $appKey, "$appKey\shell\open\command", "$appKey\DefaultIcon", "$appKey\SupportedTypes") { Ensure-Key $p }
 New-ItemProperty -LiteralPath $appKey -Name "FriendlyAppName" -Value $appName -PropertyType String -Force | Out-Null
 Set-Item -LiteralPath "$appKey\DefaultIcon" -Value "`"$dstExe`",0"
 Set-Item -LiteralPath "$appKey\shell\open\command" -Value "`"$dstExe`" `"%1`""
@@ -177,45 +211,52 @@ foreach ($e in $exts) {
     New-ItemProperty -LiteralPath "$appKey\SupportedTypes" -Name $e -Value "" -PropertyType String -Force | Out-Null
 }
 
-$progKey = "$cls\$progId"
-New-Item -ItemType Directory -Force -Path $progKey, "$progKey\shell\open\command", "$progKey\DefaultIcon" | Out-Null
-Set-Item -LiteralPath $progKey -Value "视频文件"
-New-ItemProperty -LiteralPath $progKey -Name "FriendlyTypeName" -Value "$appName 视频" -PropertyType String -Force | Out-Null
-Set-Item -LiteralPath "$progKey\DefaultIcon" -Value "`"$dstExe`",0"
-Set-Item -LiteralPath "$progKey\shell\open\command" -Value "`"$dstExe`" `"%1`""
+# 两个文件类型：视频用胶片播放图标（资源 -101），音频用音符图标（资源 -102）
+foreach ($spec in @(
+    @{ Id = $videoProgId; TypeName = "视频文件"; Friendly = "$appName 视频"; IconId = $videoIconId },
+    @{ Id = $audioProgId; TypeName = "音频文件"; Friendly = "$appName 音频"; IconId = $audioIconId }
+)) {
+    $progKey = "$cls\$($spec.Id)"
+    foreach ($p in $progKey, "$progKey\shell\open\command", "$progKey\DefaultIcon") { Ensure-Key $p }
+    Set-Item -LiteralPath $progKey -Value $spec.TypeName
+    New-ItemProperty -LiteralPath $progKey -Name "FriendlyTypeName" -Value $spec.Friendly -PropertyType String -Force | Out-Null
+    Set-Item -LiteralPath "$progKey\DefaultIcon" -Value "`"$dstExe`",-$($spec.IconId)"
+    Set-Item -LiteralPath "$progKey\shell\open\command" -Value "`"$dstExe`" `"%1`""
+}
 
 foreach ($e in $exts) {
     $ow = "$cls\$e\OpenWithProgids"
-    New-Item -ItemType Directory -Force -Path $ow | Out-Null
-    New-ItemProperty -LiteralPath $ow -Name $progId -Value "" -PropertyType String -Force | Out-Null
+    Ensure-Key $ow
+    New-ItemProperty -LiteralPath $ow -Name (Get-ProgIdForExt $e) -Value "" -PropertyType String -Force | Out-Null
 }
 
-# 3) 在「默认应用」里登记（Capabilities），设置页可直接把视频格式指给 C.player
+# 3) 在「默认应用」里登记（Capabilities），设置页可直接把视频/音频格式指给 C.player
 $cap = "HKCU:\Software\$appName\Capabilities"
 $fa = "$cap\FileAssociations"
-New-Item -ItemType Directory -Force -Path $cap, $fa | Out-Null
+Ensure-Key $cap; Ensure-Key $fa
 New-ItemProperty -LiteralPath $cap -Name "ApplicationName" -Value $appName -PropertyType String -Force | Out-Null
-New-ItemProperty -LiteralPath $cap -Name "ApplicationDescription" -Value "$appName 视频播放器" -PropertyType String -Force | Out-Null
+New-ItemProperty -LiteralPath $cap -Name "ApplicationDescription" -Value "$appName 视频音频播放器" -PropertyType String -Force | Out-Null
 New-ItemProperty -LiteralPath $cap -Name "ApplicationIcon" -Value "`"$dstExe`",0" -PropertyType String -Force | Out-Null
 foreach ($e in $exts) {
-    New-ItemProperty -LiteralPath $fa -Name $e -Value $progId -PropertyType String -Force | Out-Null
+    New-ItemProperty -LiteralPath $fa -Name $e -Value (Get-ProgIdForExt $e) -PropertyType String -Force | Out-Null
 }
-New-Item -ItemType Directory -Force -Path "HKCU:\Software\RegisteredApplications" | Out-Null
+Ensure-Key "HKCU:\Software\RegisteredApplications"
 New-ItemProperty -LiteralPath "HKCU:\Software\RegisteredApplications" -Name $appName -Value "Software\$appName\Capabilities" -PropertyType String -Force | Out-Null
 
 # 4) 接管默认打开
 if (-not $NoDefault) {
     foreach ($e in $exts) {
+        $progId = Get-ProgIdForExt $e
         $k = "$cls\$e"
-        New-Item -ItemType Directory -Force -Path $k | Out-Null
+        Ensure-Key $k
         Set-Item -LiteralPath $k -Value $progId
         # Windows 真正认的是 UserChoice，且只接受带哈希的条目：
         # 删掉再按官方算法重写一条指向 C.player 的，默认打开才会真的切过来
         $fk = "$userChoiceRoot\$e"
-        New-Item -ItemType Directory -Force -Path $fk | Out-Null
+        Ensure-Key $fk
         $uk = "$fk\UserChoice"
         if (Test-Path -LiteralPath $uk) { Remove-Item -LiteralPath $uk -Force -ErrorAction SilentlyContinue }
-        New-Item -ItemType Directory -Force -Path $uk | Out-Null
+        Ensure-Key $uk
         New-ItemProperty -LiteralPath $uk -Name "ProgId" -Value $progId -PropertyType String -Force | Out-Null
         # 哈希按「UserChoice 键的最后写入时间（截到分钟）」算；写完如果跨了分钟就重算
         $rel = "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$e\UserChoice"
@@ -225,10 +266,10 @@ if (-not $NoDefault) {
             if ((Get-KeyMinuteTime $rel) -eq $t) { break }
         }
     }
-    Write-Host "已接管 $($exts.Count) 个视频格式的默认打开" -ForegroundColor Green
+    Write-Host "已接管 $($videoExts.Count) 个视频格式 + $($audioExts.Count) 个音频格式的默认打开" -ForegroundColor Green
 } else {
     Write-Host "只登记了「打开方式」，未改默认程序（-NoDefault）" -ForegroundColor Yellow
 }
 
 Notify-Shell
-Write-Host "完成。若系统仍用旧程序打开，去 设置 → 应用 → 默认应用 里把 $appName 设为视频默认。" -ForegroundColor Green
+Write-Host "完成。若系统仍用旧程序打开，去 设置 → 应用 → 默认应用 里把 $appName 设为视频/音频默认。" -ForegroundColor Green

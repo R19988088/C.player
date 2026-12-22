@@ -1,8 +1,12 @@
 #pragma code_page(65001)
-// Windows 资源：应用图标 + 版本信息（windres 编译成 rsrc_windows_amd64.syso）
-// 图标资源 ID 用 1，Explorer / 任务栏 / “打开方式”都读它。
+// Windows 资源：应用图标 + 媒体文件图标 + 版本信息（windres 编译成 rsrc_windows_amd64.syso）
+// 图标资源 ID：1 = 应用图标（Explorer / 任务栏 / “打开方式”），
+// 101 = 视频文件图标（C.player.Video 的 DefaultIcon 用 -101），
+// 102 = 音频文件图标（C.player.Audio 的 DefaultIcon 用 -102）。
 
 1 ICON "app.ico"
+101 ICON "video.ico"
+102 ICON "audio.ico"
 
 1 VERSIONINFO
 FILEVERSION 1,0,0,0

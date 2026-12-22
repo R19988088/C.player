@@ -120,12 +120,25 @@ func main() {
 	app.savePosition()
 }
 
+var debugOut *os.File
+
 func debugf(format string, a ...interface{}) {
-	if os.Getenv("GLASSPLAYER_DEBUG") != "" {
-		if len(a) == 0 {
-			fmt.Fprintln(os.Stderr, format)
-		} else {
-			fmt.Fprintf(os.Stderr, format+"\n", a...)
+	env := os.Getenv("GLASSPLAYER_DEBUG")
+	if env == "" {
+		return
+	}
+	w := os.Stderr
+	if len(env) > 4 && env[len(env)-4:] == ".log" {
+		if debugOut == nil {
+			debugOut, _ = os.OpenFile(env, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 		}
+		if debugOut != nil {
+			w = debugOut
+		}
+	}
+	if len(a) == 0 {
+		fmt.Fprintln(w, format)
+	} else {
+		fmt.Fprintf(w, format+"\n", a...)
 	}
 }

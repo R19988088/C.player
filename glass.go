@@ -93,9 +93,10 @@ func (g *GlassRenderer) WindowShadow(winW, winH int32, rect [4]float32, radius, 
 	g.shadowPass(winW, winH, rect, radius, blur, alpha, dy, 0, 0)
 }
 
-// Shadow 在内容区坐标系里画一块柔影（菜单等浮层用），不改变视口。
+// Shadow 在内容区坐标系里画一块柔影（菜单、音频封面等浮层用），不改变视口。
+// 裁剪留 6.5 倍模糊半径：阴影第二段高斯 sigma 是 2.6×blur，2.2 倍会切出一条直边。
 func (g *GlassRenderer) Shadow(x0, y0, x1, y1, radius, blur, alpha, dy float32) {
-	pad := blur * 2.2
+	pad := blur * 6.5
 	setClip(x0-pad, y0-pad, (x1-x0)+pad*2, (y1-y0)+pad*2, g.fbH)
 	g.shadowPass(g.fbW, g.fbH, [4]float32{x0, y0, x1, y1}, radius, blur, alpha, dy,
 		float32(clipOffX), float32(clipOffY))

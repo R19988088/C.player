@@ -40,6 +40,10 @@ static int glassRenderInit(mpv_render_context **rc, mpv_handle *h) {
     return mpv_render_context_create(rc, h, params);
 }
 
+static unsigned int glassRenderUpdate(mpv_render_context *rc) {
+    return mpv_render_context_update(rc);
+}
+
 static int glassRenderFrame(mpv_render_context *rc, unsigned int fbo, int w, int h) {
     mpv_opengl_fbo fo = { (int)fbo, w, h, 0 };
     int flip = 1;
@@ -216,13 +220,12 @@ func (p *Player) Load(path string) {
 	C.glassLoadFile(p.ctx, cpath)
 }
 
-// RenderFrame 让 mpv 把当前帧渲染进给定 FBO。返回 true 表示这一帧有新内容。
+// RenderFrame 让 mpv 把当前帧渲染进给定 FBO，返回是否渲染成功。
 func (p *Player) RenderFrame(fbo uint32, w, h int32) bool {
 	if p.rc == nil {
 		return false
 	}
-	// 每帧无条件重绘：upd 位经常为 0，但 FBO 内容仍会变化
-	C.mpv_render_context_update(p.rc)
+	C.glassRenderUpdate(p.rc)
 	if ret := C.glassRenderFrame(p.rc, C.uint(fbo), C.int(w), C.int(h)); ret != 0 {
 		return false
 	}
@@ -266,6 +269,14 @@ func (p *Player) Duration() float64 { return p.getF("duration") }
 func (p *Player) Paused() bool      { return p.getB("pause") }
 func (p *Player) Ended() bool       { return p.getB("eof-reached") }
 
+// FrameRate 视频帧率，未知时返回 0。
+func (p *Player) FrameRate() float64 {
+	if f := p.getF("container-fps"); f > 0 {
+		return f
+	}
+	return p.getF("estimated-vf-fps")
+}
+
 // Height 返回视频的原始像素高度（用于决定窗口大小），未知时返回 0。
 func (p *Player) Height() float64 {
 	if h := p.getF("video-params/h"); h > 0 {
@@ -284,6 +295,7 @@ func (p *Player) Aspect() float64 {
 
 func (p *Player) TogglePause() { p.setS("pause", map[bool]string{true: "yes", false: "no"}[!p.Paused()]) }
 
+// SetPaused 直接设定暂停状态（逐帧时先停下来再算上一帧）。
 func (p *Player) setS(name, val string) {
 	n, freeN := cstr(name)
 	v, freeV := cstr(val)
@@ -299,6 +311,40 @@ func (p *Player) SeekAbsolute(t float64) {
 	C.mpv_command_string(p.ctx, c)
 }
 
+// StepFrame 逐帧：dir > 0 走下一帧，dir < 0 退回上一帧。
+// 先确保停在暂停态：播放中解码器一直往前跑，「上一帧」根本没有落点。
+func (p *Player) StepFrame(dir int) {
+	if dir < 0 {
+		p.StepBackSeek()
+		return
+	}
+	p.setS("pause", "yes")
+	c, free := cstr("frame-step")
+	defer free()
+	C.mpv_command_string(p.ctx, c)
+}
+
+// StepBackSeek 退回一帧：精确 seek 到「当前帧再往前一点」，让解码器落到上一帧。
+// mpv 自带的 frame-back-step 走 VERY_EXACT：demuxer 要多回退 0.5 秒、而且禁止丢帧，
+// 一按就是几百毫秒。这里用普通 exact seek：允许解码器把目标之前的帧丢掉，快一档。
+func (p *Player) StepBackSeek() {
+	pos := p.TimePos()
+	if pos <= 0 {
+		return
+	}
+	fps := p.FrameRate()
+	if fps <= 0 {
+		fps = 30
+	}
+	p.setS("pause", "yes")
+	back := 1.2 / fps // 略多退一点，确保落点是上一帧而不是当前帧
+	if pos <= back {
+		p.SeekAbsolute(0)
+		return
+	}
+	p.SeekAbsolute(pos - back)
+}
+
 // SeekRelative 相对跳转（秒）。
 func (p *Player) SeekRelative(d float64) {
 	cmd := "seek " + ftoa(d)
@@ -312,6 +358,38 @@ func (p *Player) SetVolume(v float64) { p.setS("volume", ftoa(v)) }
 // SetSpeed 设置播放速度（1 = 原速）。
 func (p *Player) SetSpeed(v float64) { p.setS("speed", ftoa(v)) }
 
+// HasVideo 当前文件是否有真正的视频轨（专辑封面不算视频）。
+func (p *Player) HasVideo() bool {
+	n := int(p.getI("track-list/count"))
+	for i := 0; i < n; i++ {
+		if p.getS(itoa("track-list/", i, "/type")) == "video" && !p.getB(itoa("track-list/", i, "/albumart")) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsAudioOnly 当前文件是否只有音频（没有任何真正的视频轨）。
+func (p *Player) IsAudioOnly() bool {
+	n := int(p.getI("track-list/count"))
+	if n <= 0 {
+		return false
+	}
+	hasAudio := false
+	for i := 0; i < n; i++ {
+		switch p.getS(itoa("track-list/", i, "/type")) {
+		case "video":
+			if !p.getB(itoa("track-list/", i, "/albumart")) {
+				return false
+			}
+		case "audio":
+			hasAudio = true
+		}
+	}
+	return hasAudio
+}
+
+// Tracks 列出音轨与字幕轨。
 func (p *Player) Tracks() []Track {
 	n := int(p.getI("track-list/count"))
 	var out []Track

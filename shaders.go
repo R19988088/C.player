@@ -15,19 +15,37 @@ const fsVideo = `#version 330 core
 out vec4 fragColor;
 uniform sampler2D uScene;
 uniform vec2 uRes;
-uniform vec4 uRect;      // 内容矩形
-uniform float uRadius;   // 窗口圆角
+uniform vec4 uRect;      // 内容矩形（左上角原点）
+uniform vec4 uUV;        // 贴图取样范围 (u0, vTop, u1, vBottom)
+uniform float uRadius;   // 圆角
 float sdRR(vec2 p, vec2 b, float r) {
     vec2 q = abs(p) - b + r;
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
 }
 void main() {
-    vec2 uv = vec2(gl_FragCoord.x / uRes.x, gl_FragCoord.y / uRes.y);
     vec2 p = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);
+    vec2 t = (p - uRect.xy) / max(uRect.zw - uRect.xy, vec2(1.0));
+    vec2 uv = vec2(mix(uUV.x, uUV.z, t.x), mix(uUV.y, uUV.w, t.y));
     vec2 hs = (uRect.zw - uRect.xy) * 0.5;
     float d = sdRR(p - (uRect.xy + uRect.zw) * 0.5, hs, uRadius);
     float a = clamp(0.5 - d, 0.0, 1.0);   // 1px 抗锯齿
     fragColor = vec4(texture(uScene, uv).rgb, a);
+}`
+
+// 音频模式背景：深色纵向渐变 + 中心柔光，跟液态玻璃控制栏搭配
+const fsAudioBg = `#version 330 core
+out vec4 fragColor;
+uniform vec2 uRes;
+void main() {
+    vec2 p = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y) / uRes;  // 0..1，左上原点
+    vec3 top = vec3(0.080, 0.100, 0.155);
+    vec3 bot = vec3(0.028, 0.032, 0.044);
+    vec3 col = mix(top, bot, smoothstep(0.0, 1.0, p.y));
+    float aspect = uRes.x / max(uRes.y, 1.0);
+    vec2 q = (p - vec2(0.5, 0.42)) * vec2(aspect, 1.0);
+    col += vec3(0.10, 0.145, 0.235) * exp(-dot(q, q) * 5.5);
+    col += vec3(0.07, 0.09, 0.13) * smoothstep(0.25, 0.0, p.y);
+    fragColor = vec4(col, 1.0);
 }`
 
 // ---------------------------------------------------------------------------
@@ -222,7 +240,7 @@ const fsIcon = `#version 330 core
 out vec4 fragColor;
 uniform vec2  uRes;
 uniform vec4  uBox;      // 图标外框（左上角原点，px）
-uniform int   uMode;     // 0 三角 1 暂停 2 关闭 3 最小化 4 最大化 5 还原 6 勾 7 拖动条
+uniform int   uMode;     // 0 三角 1 暂停 2 关闭 3 最小化 4 最大化 5 还原 6 勾 7 拖动条 8 音符
 uniform vec4  uColor;
 uniform float uOpacity;
 
@@ -277,8 +295,19 @@ void main() {
     } else if (uMode == 6) {                // 勾
         d = min(sdSeg(q, vec2(-0.45, 0.05), vec2(-0.12, 0.40), 0.11),
                 sdSeg(q, vec2(-0.12, 0.40), vec2(0.48, -0.42), 0.11));
-    } else {                                // 拖动条（进度条默认位）
+    } else if (uMode == 7) {                // 拖动条（进度条默认位）
         d = sdSeg(q, vec2(-0.7, 0.0), vec2(0.7, 0.0), 0.16);
+    } else {                                // 音符（音频模式）
+        // 两个略扁的音符头
+        vec2 h1 = (q - vec2(-0.34, 0.46)) / vec2(0.255, 0.195);
+        vec2 h2 = (q - vec2(0.22, 0.37)) / vec2(0.255, 0.195);
+        float d1 = (length(h1) - 1.0) * 0.195;
+        float d2 = (length(h2) - 1.0) * 0.195;
+        // 两根符干 + 顶部斜横梁
+        float s1 = sdSeg(q, vec2(-0.12, 0.46), vec2(-0.12, -0.42), 0.072);
+        float s2 = sdSeg(q, vec2(0.44, 0.37), vec2(0.44, -0.51), 0.072);
+        float bm = sdSeg(q, vec2(-0.12, -0.40), vec2(0.44, -0.49), 0.095);
+        d = min(min(min(d1, d2), min(s1, s2)), bm) - 0.015;
     }
 
     float a = clamp(0.5 - d * s / 1.2, 0.0, 1.0);

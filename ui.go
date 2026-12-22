@@ -9,6 +9,7 @@ import (
 	"image/png"
 	"math"
 	"os"
+	"strings"
 	"time"
 	"unsafe"
 
@@ -24,7 +25,7 @@ const (
 
 type menuItem struct {
 	header  bool
-	kind    int // 0 音频, 1 字幕, 2 关闭字幕
+	kind    int // 0 音频, 1 字幕, 2 关闭字幕, 3 控制开关
 	label   string
 	sub     string
 	id      int64
@@ -39,7 +40,9 @@ type App struct {
 	glass *GlassRenderer
 	text  *TextRenderer
 	progV *Program
+	progBg *Program // 音频模式背景渐变
 	fb    *Framebuffer
+	scene *Framebuffer // 音频模式的合成舞台（控制栏玻璃折射它的画面）
 	fbW   int32
 	fbH   int32
 	totW  int32 // 整窗尺寸（= 内容 + 两侧投影留白）
@@ -58,6 +61,7 @@ type App struct {
 	lastMove     time.Time
 	pointerSeen  time.Time // 最后一次确认“光标在窗口里”的时刻（用于渐隐的缓冲）
 	barT         float32   // 控制栏显示进度 0..1
+	btnT         float32   // 右上角窗口按钮显示进度 0..1（跟 barT 同步）
 	menuOpen     bool
 	menuX, menuY float32
 	items        []menuItem
@@ -65,6 +69,8 @@ type App struct {
 	dragging     bool
 	dragT        float64
 	lastSeek     time.Time
+	// 右键「控制」里的开关：开 = 左右方向键逐帧，关 = 一次 10 秒
+	frameStep bool
 
 	ripples []Ripple
 	rippleT []float32
@@ -105,6 +111,13 @@ type App struct {
 	title  string
 	titleT float32
 
+	// 音频模式：没有真正的视频轨（mp3/flac/... 或只有专辑封面）
+	audioOnly bool
+	artAR     float64 // 专辑封面比例（>0 表示 mpv 渲染了封面）
+	audioFit  string  // 已经按音频尺寸摆过的文件
+	audioName string  // 文件名（不含扩展名，音频舞台显示用）
+	audioExt  string  // 扩展名（大写）
+
 	frames  int
 	fps     float64
 	lastFPS time.Time
@@ -124,18 +137,24 @@ func NewApp(win *glfw.Window, p *Player) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
+	bg, err := newProgram(vsFullscreen, fsAudioBg)
+	if err != nil {
+		return nil, err
+	}
 	app := &App{
-		win: win, player: p, quad: quad, glass: gr, text: tx, progV: pv,
+		win: win, player: p, quad: quad, glass: gr, text: tx, progV: pv, progBg: bg,
 		lastMove: time.Now(), lastFPS: time.Now(),
 		pointerSeen: time.Now(),
 		menuHover:   -1, winBtnHover: -1,
-		resume: newResumeStore(),
+		frameStep: true, // 默认就按帧走，右菜单里可以关掉换成 10 秒一跳
+		resume:    newResumeStore(),
 	}
 	installContextMenu(app)
 	installResizeHooks(func() float64 { return app.ar }, app.paintDuringResize)
 	// 窗口过程用它判断“这一点是不是自绘的窗口按钮”，避免按钮边缘被当成拖拽带
 	installWinButtonHit(func(x, y float64) bool {
-		return app.winBtnAt(float32(x), float32(y)) >= 0
+		// 按钮和控制栏一起淡出：没显形时这块交回给系统的拖拽带
+		return app.winBtnsReady() && app.winBtnAt(float32(x), float32(y)) >= 0
 	})
 	return app, nil
 }
@@ -147,6 +166,11 @@ func (a *App) OpenFile(path string) {
 	a.SetTitle(path)
 	a.win.SetTitle(appTitle + " — " + path)
 	a.curFile = path
+	a.audioOnly = false
+	a.artAR = 0
+	a.audioFit = ""
+	a.fitKey = 0
+	a.ar = 0
 	a.resumeAt = a.resume.get(path) // <=0 表示没有记录
 	a.lastSave = time.Now()
 }
@@ -253,16 +277,24 @@ func (a *App) buildMenu() []menuItem {
 		}
 	}
 
-	items = append(items, menuItem{header: true, label: "字幕"})
-	anySelected := false
-	for _, t := range subs {
-		if t.Selected {
-			anySelected = true
+	// 音频文件没有字幕轨，不显示这一栏
+	if !a.audioOnly || len(subs) > 0 {
+		items = append(items, menuItem{header: true, label: "字幕"})
+		anySelected := false
+		for _, t := range subs {
+			if t.Selected {
+				anySelected = true
+			}
+		}
+		items = append(items, menuItem{kind: 2, label: "关闭字幕", checked: !anySelected})
+		for i, t := range subs {
+			items = append(items, menuItem{kind: 1, label: trackLabel(t, i), id: t.ID, checked: t.Selected})
 		}
 	}
-	items = append(items, menuItem{kind: 2, label: "关闭字幕", checked: !anySelected})
-	for i, t := range subs {
-		items = append(items, menuItem{kind: 1, label: trackLabel(t, i), id: t.ID, checked: t.Selected})
+
+	if !a.audioOnly {
+		items = append(items, menuItem{header: true, label: "控制"})
+		items = append(items, menuItem{kind: 3, label: "左右方向单帧播放", checked: a.frameStep})
 	}
 	return items
 }
@@ -367,6 +399,18 @@ func (a *App) winBtnAt(x, y float32) int {
 	return -1
 }
 
+// winBtnsReady 窗口按钮是否已经显形。显隐跟控制栏同步，所以两者一起出现、一起消失；
+// 还没显形时既不响应点击，也不挡住顶部的拖拽带（否则会点出一个看不见的关闭）。
+func (a *App) winBtnsReady() bool { return drawsWindowButtons() && a.btnT > 0.55 }
+
+// pointerOnWinBtns 光标是否停在窗口按钮上：停在那儿就保持整条 chrome 不收起。
+func (a *App) pointerOnWinBtns() bool {
+	if !a.inWindow || !drawsWindowButtons() {
+		return false
+	}
+	return a.winBtnAt(a.mx, a.my) >= 0
+}
+
 // ------------------------------------------------------------------ 输入
 
 // cursorToFB 把 GLFW 报的光标位置（窗口内容区逻辑坐标）换算成帧缓冲像素。
@@ -466,7 +510,7 @@ func (a *App) updateHover() {
 	a.trackHover = in && (a.dragging || (visible && inside(a.trackHit, a.mx, a.my)))
 	a.playHover = in && a.barT > 0.2 && inside(a.play, a.mx, a.my)
 	a.winBtnHover = -1
-	if in && drawsWindowButtons() {
+	if a.inWindow && a.winBtnsReady() {
 		a.winBtnHover = a.winBtnAt(a.mx, a.my)
 	}
 	a.menuHover = -1
@@ -530,7 +574,7 @@ func (a *App) OnMouseButton(button glfw.MouseButton, action glfw.Action) {
 	// 按下：命中一律用当前光标位置现算，不看上一帧缓存的 hover。
 	// 光标刚移开控制栏就点画面时，旧的 hover 会把点击当成点进度条。
 	a.lastMove = time.Now()
-	if drawsWindowButtons() && a.inWindow {
+	if a.inWindow && a.winBtnsReady() {
 		if i := a.winBtnAt(a.mx, a.my); i >= 0 {
 			switch i {
 			case 0:
@@ -629,6 +673,9 @@ func (a *App) applyItem(it menuItem) {
 		}
 	case 2:
 		a.player.DisableSubChecked()
+	case 3:
+		a.frameStep = !a.frameStep
+		debugf("frame-step: %v", a.frameStep)
 	}
 }
 
@@ -649,19 +696,9 @@ func (a *App) OnKey(key glfw.Key, action glfw.Action, mods glfw.ModifierKey) {
 	case glfw.KeySpace:
 		a.player.TogglePause()
 	case glfw.KeyRight:
-		if mods&glfw.ModShift != 0 {
-			a.player.SeekRelative(30)
-		} else {
-			a.player.SeekRelative(5)
-		}
-		a.lastMove = time.Now()
+		a.stepArrow(1, mods)
 	case glfw.KeyLeft:
-		if mods&glfw.ModShift != 0 {
-			a.player.SeekRelative(-30)
-		} else {
-			a.player.SeekRelative(-5)
-		}
-		a.lastMove = time.Now()
+		a.stepArrow(-1, mods)
 	case glfw.KeyF:
 		a.toggleFullscreen()
 	case glfw.KeyM:
@@ -675,6 +712,21 @@ func (a *App) OnKey(key glfw.Key, action glfw.Action, mods glfw.ModifierKey) {
 			a.toggleFullscreen()
 		}
 	}
+}
+
+// stepArrow 左右方向键。右键菜单「控制 · 左右方向单帧播放」勾着时逐帧，
+// 取消勾选就回到按秒跳：一次 10 秒（按住 Shift 仍是 30 秒的快跳）。
+func (a *App) stepArrow(dir int, mods glfw.ModifierKey) {
+	if a.frameStep && !a.audioOnly {
+		a.player.StepFrame(dir)
+	} else {
+		d := 10.0
+		if mods&glfw.ModShift != 0 {
+			d = 30
+		}
+		a.player.SeekRelative(float64(dir) * d)
+	}
+	a.lastMove = time.Now()
 }
 
 // fitToAspect 让窗口按视频比例、并按内容分辨率定大小：
@@ -696,6 +748,30 @@ func (a *App) fitToAspect() {
 		a.fitKey = key
 		// 窗口是 DPI 感知的无边框窗，SetSize 给的就是像素
 		a.win.SetSize(int(math.Round(h*a.ar)), int(math.Round(h)))
+	}
+}
+
+// fitAudioWindow 给音频文件一个紧凑的横向窗口：每支音频只摆一次，
+// 用户之后怎么拉伸都行。全屏/最大化时不动。
+func (a *App) fitAudioWindow() {
+	if a.curFile == "" || a.audioFit == a.curFile {
+		return
+	}
+	a.audioFit = a.curFile
+	if a.isFullscreen() || isMaximized(a.win) {
+		return
+	}
+	s := float64(a.scale)
+	if s <= 0 {
+		s = 1
+	}
+	w, h := int(math.Round(760*s)), int(math.Round(460*s))
+	a.win.SetSize(w, h)
+	if m := glfw.GetPrimaryMonitor(); m != nil {
+		wx, wy, ww, wh := m.GetWorkarea()
+		if ww > 0 && wh > 0 {
+			a.win.SetPos(wx+(ww-w)/2, wy+(wh-h)/2)
+		}
 	}
 }
 
@@ -746,9 +822,25 @@ func (a *App) Frame(now time.Time, dt float32) {
 	a.winH = int32(float32(a.fbH) / sx)
 	winScale = float64(sx)
 
-	// 视频比例：窗口跟着它走（每 300ms 更新一次，拖动时读得不多）
+	// 视频比例：窗口跟着它走（每 300ms 更新一次，拖动时读得不多）。
+	// 音频没有真正的视频轨：不按封面比例锁窗口，改用紧凑的音频窗口 + 专属舞台。
 	if now.Sub(a.lastAR) > 300*time.Millisecond {
-		a.ar = a.player.Aspect()
+		rawAR := a.player.Aspect()
+		wasAudio := a.audioOnly
+		a.audioOnly = a.player.IsAudioOnly()
+		if a.audioOnly {
+			a.ar = 0
+			if rawAR > 0 {
+				a.artAR = rawAR
+			}
+			a.fitAudioWindow()
+		} else {
+			a.ar = rawAR
+			a.artAR = 0
+		}
+		if a.audioOnly != wasAudio {
+			debugf("audio mode: %v coverAR=%.2f", a.audioOnly, a.artAR)
+		}
 		a.lastAR = now
 		a.restorePosition()
 		if a.ar > 0 && !a.inResize {
@@ -786,8 +878,8 @@ func (a *App) Frame(now time.Time, dt float32) {
 		}
 	}
 
-	// 控制栏自动隐藏：只有在光标真的还在窗口里时，才谈得上“保持显示”。
-	// 光标离开窗口（或窗口被别的窗口盖住、被移走）就收回去，标题同理。
+	// 控制栏和右上角三个窗口按钮共用一套显隐条件：一起浮出、一起收起。
+	// 暂停时常驻——光标离开窗口也不收。
 	playing := !a.player.Paused()
 	dur := a.player.Duration()
 	target := float32(0)
@@ -796,7 +888,9 @@ func (a *App) Frame(now time.Time, dt float32) {
 		case a.dragging:
 			// 拖进度条时即使把光标拖出窗口，控制栏也要跟着手
 			target = 1
-		case a.inWindow && (!playing || a.menuOpen || a.pointerInControls() ||
+		case !playing:
+			target = 1
+		case a.inWindow && (a.menuOpen || a.pointerInControls() || a.pointerOnWinBtns() ||
 			now.Sub(a.lastMove) < 2200*time.Millisecond):
 			target = 1
 		case !a.inWindow && now.Sub(a.pointerSeen) < 250*time.Millisecond:
@@ -811,6 +905,13 @@ func (a *App) Frame(now time.Time, dt float32) {
 	}
 	k := minf(1, dt*speed)
 	a.barT += (target - a.barT) * k
+
+	// 窗口按钮跟着控制栏一起收放；没有片子时一直留着（空窗口也得能点关闭）
+	btnTarget := target
+	if dur <= 0 {
+		btnTarget = 1
+	}
+	a.btnT += (btnTarget - a.btnT) * k
 
 	// 顶部标题：光标划到窗口上沿时浮出来；鼠标离开窗口立刻收回去
 	titleZone := float32(78) * a.scale
@@ -845,6 +946,22 @@ func (a *App) Frame(now time.Time, dt float32) {
 	a.fb.bind()
 	a.player.RenderFrame(a.fb.FBO, a.fbW, a.fbH)
 
+	// 1.5) 音频模式：把音频舞台（渐变 + 封面/音符 + 标题）画进独立场景 FBO，
+	// 这样后面控制栏的玻璃折射取到的就是真正的音频画面。
+	disp := a.fb.Tex
+	if a.audioOnly {
+		if a.scene == nil {
+			a.scene = newFramebuffer(a.fbW, a.fbH)
+		} else if a.scene.W != a.fbW || a.scene.H != a.fbH {
+			a.scene.resize(a.fbW, a.fbH)
+		}
+		a.scene.bind()
+		gl.Viewport(0, 0, a.fbW, a.fbH)
+		gl.Disable(gl.SCISSOR_TEST)
+		a.drawAudioStage()
+		disp = a.scene.Tex
+	}
+
 	// 2) 合成到默认帧缓冲
 	gl.BindFramebuffer(gl.FRAMEBUFFER, 0)
 	gl.Viewport(0, 0, a.totW, a.totH)
@@ -859,7 +976,7 @@ func (a *App) Frame(now time.Time, dt float32) {
 	a.glass.RoundRect(0, 0, float32(a.fbW), float32(a.fbH), 0,
 		[4]float32{0.055, 0.060, 0.075, 1}, 1)
 
-	a.drawVideo()
+	a.drawVideo(disp)
 
 	// 3) 菜单由系统绘制（Win32 弹出菜单 / NSMenu），这里不画
 
@@ -867,7 +984,7 @@ func (a *App) Frame(now time.Time, dt float32) {
 	a.drawTitle()
 
 	// 4) 控制栏
-	a.drawBar()
+	a.drawBar(disp)
 
 	// 5) 窗口按钮
 	if drawsWindowButtons() {
@@ -918,7 +1035,7 @@ func (a *App) paintDuringResize(cw, ch int32) {
 	}
 }
 
-// SetTitle 记下当前视频标题（文件名），用来在顶部浮出显示。
+// SetTitle 记下当前媒体标题（文件名），顶部浮出显示，也是音频舞台的标题。
 func (a *App) SetTitle(path string) {
 	name := path
 	for i := len(path) - 1; i >= 0; i-- {
@@ -928,6 +1045,26 @@ func (a *App) SetTitle(path string) {
 		}
 	}
 	a.title = name
+	a.audioName, a.audioExt = name, ""
+	if dot := strings.LastIndexByte(name, '.'); dot > 0 {
+		a.audioName = name[:dot]
+		a.audioExt = strings.ToUpper(name[dot+1:])
+	}
+}
+
+// fitText 把文字裁到 maxW 内，末尾加省略号。
+func (a *App) fitText(txt string, size int, maxW float32) string {
+	if w, _ := a.text.Measure(txt, size); w <= maxW {
+		return txt
+	}
+	r := []rune(txt)
+	for len(r) > 1 {
+		r = r[:len(r)-1]
+		if w, _ := a.text.Measure(string(r)+"…", size); w <= maxW {
+			return string(r) + "…"
+		}
+	}
+	return "…"
 }
 
 func (a *App) drawTitle() {
@@ -952,20 +1089,136 @@ func (a *App) drawTitle() {
 	a.text.Draw(txt, 18*s, 12*s, sz, [4]float32{1, 1, 1, 0.95}, a.titleT, AlignLeft, a.fbW, a.fbH)
 }
 
-func (a *App) drawVideo() {
-	if a.fb == nil || a.fb.Tex.id == 0 {
+func (a *App) drawVideo(tex *Texture) {
+	a.drawTexRect(tex, 0, 0, float32(a.fbW), float32(a.fbH), 0, [4]float32{0, 1, 1, 0})
+}
+
+// drawTexRect 把一张纹理按 uv 裁剪后画进圆角矩形 (x0,y0)-(x1,y1)。
+// uv = (u0, vTop, u1, vBottom)：纹理坐标原点在左下，显示时顶部对应 vTop。
+func (a *App) drawTexRect(tex *Texture, x0, y0, x1, y1, radius float32, uv [4]float32) {
+	if tex == nil || tex.id == 0 {
 		return
 	}
 	clipAll(a.fbW, a.fbH)
 	a.progV.use()
 	a.progV.u2f("uRes", float32(a.fbW), float32(a.fbH))
-	a.progV.u4f("uRect", 0, 0, float32(a.fbW), float32(a.fbH))
-	a.progV.u1f("uRadius", 0)
-	a.fb.Tex.bind(0)
+	a.progV.u4f("uRect", x0, y0, x1, y1)
+	a.progV.u4f("uUV", uv[0], uv[1], uv[2], uv[3])
+	a.progV.u1f("uRadius", radius)
+	tex.bind(0)
 	a.progV.u1i("uScene", 0)
 	gl.Enable(gl.BLEND)
 	gl.BlendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
 	a.quad.draw()
+}
+
+// drawAudioStage 画音频模式的整块舞台：渐变底 + 封面（或音符圆盘）+ 文件名。
+// 目标是当前绑定的场景 FBO。
+func (a *App) drawAudioStage() {
+	// 背景：由 fsAudioBg 画满整窗
+	clipAll(a.fbW, a.fbH)
+	a.progBg.use()
+	a.progBg.u2f("uRes", float32(a.fbW), float32(a.fbH))
+	gl.Disable(gl.BLEND)
+	a.quad.draw()
+	gl.Enable(gl.BLEND)
+	gl.BlendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
+
+	s := a.scale
+	W, H := float32(a.fbW), float32(a.fbH)
+	// 舞台：上让出窗口按钮，下让出控制栏
+	stageTop := 46 * s
+	stageBottom := H - 92*s
+	if stageBottom < stageTop+80*s {
+		stageBottom = stageTop + 80*s
+	}
+	stageH := stageBottom - stageTop
+
+	titleSize := int(17 * s)
+	if titleSize < 11 {
+		titleSize = 11
+	}
+	subSize := int(11 * s)
+	if subSize < 9 {
+		subSize = 9
+	}
+	_, th := a.text.Measure("国Ag", titleSize)
+	_, sh := a.text.Measure("FLAC 音频", subSize)
+	gap := 6 * s
+	textH := th + gap + sh
+	blockGap := 18 * s
+
+	blockTop := stageTop
+	if a.artAR > 0 {
+		// 封面：舞台里最大的等比方形/矩形，下面留给标题
+		maxH := stageH - textH - blockGap
+		if maxH < 70*s {
+			maxH = 70 * s
+		}
+		maxW := W * 0.5
+		if maxW < 70*s {
+			maxW = 70 * s
+		}
+		cw, ch := maxW, maxW/float32(a.artAR)
+		if ch > maxH {
+			ch = maxH
+			cw = ch * float32(a.artAR)
+		}
+		blockTop = stageTop + (stageH-(ch+blockGap+textH))*0.5
+		x0 := (W - cw) * 0.5
+		y0 := blockTop
+		rad := 14 * s
+		a.glass.Shadow(x0, y0, x0+cw, y0+ch, rad, 24*s, 0.55, 12*s)
+		// mpv 把封面按比例居中放进整个 FBO：算出封面在 FBO 里的矩形，只取这一块
+		fw, fh := W, H
+		ar := float32(a.artAR)
+		fwC, fhC := fw, fw/ar
+		if fhC > fh {
+			fhC = fh
+			fwC = fh * ar
+		}
+		fx0, fy0 := (fw-fwC)*0.5, (fh-fhC)*0.5
+		uv := [4]float32{fx0 / fw, 1 - fy0/fh, (fx0 + fwC) / fw, 1 - (fy0 + fhC) / fh}
+		a.drawTexRect(a.fb.Tex, x0, y0, x0+cw, y0+ch, rad, uv)
+		blockTop = y0 + ch + blockGap
+	} else {
+		// 无封面：玻璃圆盘 + 音符
+		R := stageH * 0.27
+		if m := W * 0.19; R > m {
+			R = m
+		}
+		if R < 30*s {
+			R = 30 * s
+		}
+		blockTop = stageTop + (stageH-(2*R+blockGap+textH))*0.5
+		cx, cy := W*0.5, blockTop+R
+		// 背后柔光
+		a.glass.RoundRect(cx-R*1.7, cy-R*1.7, cx+R*1.7, cy+R*1.7, R*1.7,
+			[4]float32{0.30, 0.48, 0.85, 0.075}, 1)
+		// 圆盘：亮环 + 深色盘面 + 内圈细环
+		a.glass.RoundRect(cx-R-1.5*s, cy-R-1.5*s, cx+R+1.5*s, cy+R+1.5*s, R+1.5*s,
+			[4]float32{1, 1, 1, 0.20}, 1)
+		a.glass.RoundRect(cx-R, cy-R, cx+R, cy+R, R, [4]float32{0.085, 0.115, 0.175, 0.96}, 1)
+		a.glass.RoundRect(cx-R*0.84, cy-R*0.84, cx+R*0.84, cy+R*0.84, R*0.84,
+			[4]float32{1, 1, 1, 0.06}, 1)
+		a.glass.RoundRect(cx-R*0.80, cy-R*0.80, cx+R*0.80, cy+R*0.80, R*0.80,
+			[4]float32{0.085, 0.115, 0.175, 0.98}, 1)
+		ic := R * 0.58
+		a.glass.Icon(cx-ic, cy-ic, cx+ic, cy+ic, 8, [4]float32{0.94, 0.97, 1, 0.96}, 1)
+		blockTop += 2*R + blockGap
+	}
+
+	// 标题 + 格式副标题，水平居中
+	cx := W * 0.5
+	maxW := W - 80*s
+	name := a.fitText(a.audioName, titleSize, maxW)
+	a.text.Draw(name, cx, blockTop, titleSize, [4]float32{1, 1, 1, 0.96}, 1, AlignCenter, a.fbW, a.fbH)
+	sub := "音频"
+	if a.audioExt != "" {
+		sub = a.audioExt + "  ·  音频"
+	}
+	a.text.Draw(sub, cx, blockTop+th+gap, subSize, [4]float32{0.70, 0.76, 0.86, 0.85}, 1, AlignCenter, a.fbW, a.fbH)
+	clipAll(a.fbW, a.fbH)
 }
 
 func (a *App) glassRipples() []Ripple {
@@ -984,9 +1237,12 @@ func (a *App) glassRipples() []Ripple {
 	return out
 }
 
-func (a *App) drawBar() {
+func (a *App) drawBar(tex *Texture) {
 	if a.barT <= 0.01 || a.fb == nil {
 		return
+	}
+	if tex == nil {
+		tex = a.fb.Tex
 	}
 	s := a.scale
 	op := easeOut(a.barT)
@@ -1018,7 +1274,7 @@ func (a *App) drawBar() {
 	gs.Rough = 0.08
 	gs.SceneDepth = 8 * s
 	gs.Opacity = op
-	a.glass.Glass(tr[0], tr[1], tr[2], tr[3], gs, a.fb.Tex)
+	a.glass.Glass(tr[0], tr[1], tr[2], tr[3], gs, tex)
 	// 已播放部分
 	playedW := (tr[2] - tr[0]) * frac
 	if playedW > 1.5 {
@@ -1052,7 +1308,7 @@ func (a *App) drawBar() {
 	// 珠子下方的投影，让它真的"浮"在画面上
 	a.glass.RoundRect(pb[0]+1*s, pb[1]+3*s, pb[2]+1*s, pb[3]+3*s, bs.Radius,
 		[4]float32{0, 0, 0, 0.28}, op)
-	a.glass.Glass(pb[0], pb[1], pb[2], pb[3], bs, a.fb.Tex)
+	a.glass.Glass(pb[0], pb[1], pb[2], pb[3], bs, tex)
 
 	mode := int32(0)
 	if !a.player.Paused() {
@@ -1118,13 +1374,17 @@ func (a *App) drawMenu() {
 }
 
 func (a *App) drawWindowButtons() {
+	if a.btnT <= 0.01 || len(a.winBtnR) == 0 {
+		return
+	}
 	s := a.scale
+	op := easeOut(a.btnT)
 	names := []int32{3, 4, 2}
 	for i, r := range a.winBtnR {
 		if a.winBtnHover == i {
-			col := [4]float32{1, 1, 1, 0.12}
+			col := [4]float32{1, 1, 1, 0.12 * op}
 			if i == 2 {
-				col = [4]float32{0.91, 0.16, 0.18, 0.95}
+				col = [4]float32{0.91, 0.16, 0.18, 0.95 * op}
 			}
 			a.glass.RoundRect(r[0], r[1], r[2], r[3], 4*s, col, 1)
 		}
@@ -1132,7 +1392,8 @@ func (a *App) drawWindowButtons() {
 		if i == 1 && isMaximized(a.win) {
 			mode = 5
 		}
-		a.glass.Icon(r[0]+13*s, r[1]+9*s, r[2]-13*s, r[3]-9*s, mode, [4]float32{1, 1, 1, 0.9}, 1)
+		a.glass.Icon(r[0]+13*s, r[1]+9*s, r[2]-13*s, r[3]-9*s, mode,
+			[4]float32{1, 1, 1, 0.9 * op}, 1)
 	}
 	clipAll(a.fbW, a.fbH)
 }
